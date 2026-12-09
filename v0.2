@@ -1,12 +1,12 @@
 // ==WindhawkMod==
 // @id              taskbar-volume-close
 // @name            Taskbar Volume + Middle Click Close
-// @description     Scroll over a taskbar button to change that app's volume, middle click to close it
-// @version         0.1
+// @description     Scroll over a taskbar button to change that app's volume, middle click to close it, plus transparent taskbar and hidden Start/Tray
+// @version         0.2
 // @author          Jun-Jv
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lcomctl32 -lhid -lntdll -lole32 -loleaut32 -lruntimeobject
+// @compilerOptions -lcomctl32 -lhid -lntdll -lole32 -loleaut32 -lruntimeobject -lversion
 // ==/WindhawkMod==
 
 // Source code is published under The GNU General Public License v3.0.
@@ -14,17 +14,20 @@
 // Based on:
 // * Taskbar Volume Control Per-App (taskbar-volume-control-per-app) by m417z.
 // * Middle click to close on the taskbar (taskbar-button-click) by m417z.
+// * Vertical Taskbar for Windows 11 (taskbar-vertical) XAML patterns by m417z.
 
 // ==WindhawkModReadme==
 /*
-# Taskbar Volume + Middle Click Close
+# Taskbar Volume + Middle Click Close (v0.2)
 
 * Scroll the mouse wheel over a taskbar button to change that app's volume.
 * Middle click a taskbar button to close the app.
 * Ctrl + middle click toggles mute (configurable).
 * Alt + middle click ends the task (configurable).
+* Transparent / translucent taskbar background & border toggle.
+* Option to hide the Start button and the System Tray.
 
-Windows 11 only (new taskbar).
+Windows 11 only (new XAML taskbar).
 */
 // ==/WindhawkModReadme==
 
@@ -66,6 +69,17 @@ Windows 11 only (new taskbar).
     $name: Alt
   $name: Keys to end task
   $description: Hold these keys while middle clicking to end the task (kill the process) instead of closing the window.
+- taskbarOpacity: 0
+  $name: Taskbar background opacity (%)
+  $description: 0 = completely transparent (see-through), 100 = default Windows background.
+- hideTaskbarBorder: true
+  $name: Hide taskbar top border line
+  $description: Hides the 1px border line at the edge of the taskbar.
+- hideStartButton: true
+  $name: Hide Start button
+- hideSystemTray: true
+  $name: Hide system tray
+  $description: Hides the notification area, clock, and quick settings icons.
 */
 // ==/WindhawkModSettings==
 
@@ -93,14 +107,17 @@ Windows 11 only (new taskbar).
 #undef GetCurrentTime
 
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.ViewManagement.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 
 using namespace winrt::Windows::UI::Xaml;
+using namespace winrt::Windows::UI::Xaml::Automation;
 
 enum {
     MULTIPLE_ITEMS_BEHAVIOR_NONE,
@@ -121,12 +138,21 @@ struct {
     int multipleItemsBehavior;
     bool keysToEndTaskCtrl;
     bool keysToEndTaskAlt;
+    int taskbarOpacity;
+    bool hideTaskbarBorder;
+    bool hideStartButton;
+    bool hideSystemTray;
 } g_settings;
 
 std::atomic<bool> g_taskbarViewDllLoaded;
+std::atomic<bool> g_systemTrayModuleHooked;
+std::atomic<bool> g_unloading;
+std::atomic<int> g_hookCallCounter;
+std::atomic<int> g_queuedApplyCount;
 
-// True if all the symbols needed by the middle click to close feature exist.
+// True if all the symbols needed by optional modules exist.
 bool g_closeSymbolsOk;
+bool g_appearanceSymbolsOk;
 
 IMMDeviceEnumerator* g_pDeviceEnumerator;
 
@@ -619,6 +645,480 @@ bool RunFromWindowThread(HWND hWnd,
     UnhookWindowsHookEx(hook);
 
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Shared XAML visual tree helpers (reused by appearance, dock, and vertical).
+// ---------------------------------------------------------------------------
+
+FrameworkElement EnumChildElements(
+    FrameworkElement element,
+    std::function<bool(FrameworkElement)> enumCallback) {
+    if (!element) {
+        return nullptr;
+    }
+
+    int childrenCount = Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < childrenCount; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(element, i)
+                         .try_as<FrameworkElement>();
+        if (!child) {
+            continue;
+        }
+
+        if (enumCallback(child)) {
+            return child;
+        }
+    }
+
+    return nullptr;
+}
+
+FrameworkElement FindChildByName(FrameworkElement element, PCWSTR name) {
+    return EnumChildElements(element, [name](FrameworkElement child) {
+        return child.Name() == name;
+    });
+}
+
+FrameworkElement FindChildByClassName(FrameworkElement element,
+                                      PCWSTR className) {
+    return EnumChildElements(element, [className](FrameworkElement child) {
+        return winrt::get_class_name(child) == className;
+    });
+}
+
+FrameworkElement FindDescendantByName(DependencyObject element, PCWSTR name) {
+    if (!element) {
+        return nullptr;
+    }
+
+    int childrenCount = Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < childrenCount; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(element, i);
+        auto childElement = child.try_as<FrameworkElement>();
+        if (childElement && childElement.Name() == name) {
+            return childElement;
+        }
+
+        if (auto result = FindDescendantByName(child, name)) {
+            return result;
+        }
+    }
+
+    return nullptr;
+}
+
+FrameworkElement FindTaskbarFrame(FrameworkElement content) {
+    if (content && winrt::get_class_name(content) == L"Taskbar.TaskbarFrame") {
+        return content;
+    }
+
+    return FindChildByName(content, L"TaskbarFrame");
+}
+
+Controls::ContentControl FindSystemTrayItem(FrameworkElement taskbarFrame) {
+    FrameworkElement repeater = taskbarFrame;
+    if (!(repeater = FindChildByName(repeater, L"RootGrid")) ||
+        !(repeater = FindChildByName(repeater, L"TaskbarFrameRepeater"))) {
+        return nullptr;
+    }
+
+    Controls::ContentControl systemTrayItem = nullptr;
+    EnumChildElements(repeater, [&systemTrayItem](FrameworkElement child) {
+        if (winrt::get_class_name(child) !=
+            L"Taskbar.TaskbarExtensionElement") {
+            return false;
+        }
+
+        auto extensionElement = child.try_as<Controls::ContentControl>();
+        if (!extensionElement) {
+            return false;
+        }
+
+        auto content = extensionElement.Content().try_as<FrameworkElement>();
+        if (!content ||
+            winrt::get_class_name(content) != L"SystemTray.SystemTrayFrame") {
+            return false;
+        }
+
+        systemTrayItem = extensionElement;
+        return true;
+    });
+
+    return systemTrayItem;
+}
+
+FrameworkElement FindSystemTrayFrame(FrameworkElement content) {
+    auto taskbarFrame = FindTaskbarFrame(content);
+    if (taskbarFrame != content) {
+        return FindChildByClassName(content, L"SystemTray.SystemTrayFrame");
+    }
+
+    auto systemTrayItem = FindSystemTrayItem(taskbarFrame);
+    return systemTrayItem ? systemTrayItem.Content().as<FrameworkElement>()
+                          : nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: Taskbar transparency + Hide Start button + Hide System Tray.
+// Accessed only from the taskbar UI thread.
+// ---------------------------------------------------------------------------
+
+[[clang::no_destroy]] std::vector<winrt::weak_ref<XamlRoot>>
+    g_knownTaskbarXamlRoots;
+[[clang::no_destroy]] std::vector<winrt::weak_ref<XamlRoot>>
+    g_applyAppearanceQueued;
+
+void TrackTaskbarXamlRoot(XamlRoot xamlRoot) {
+    if (g_unloading || !xamlRoot) {
+        return;
+    }
+
+    std::erase_if(g_knownTaskbarXamlRoots,
+                  [](const auto& ref) { return !ref.get(); });
+
+    for (const auto& ref : g_knownTaskbarXamlRoots) {
+        if (ref.get() == xamlRoot) {
+            return;
+        }
+    }
+
+    g_knownTaskbarXamlRoots.push_back(winrt::make_weak(xamlRoot));
+}
+
+bool ContainsCaseInsensitive(std::wstring_view haystack,
+                             std::wstring_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+
+    auto it = std::search(
+        haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+        [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); });
+    return it != haystack.end();
+}
+
+bool IsStartButtonElement(FrameworkElement const& element) {
+    if (!element) {
+        return false;
+    }
+
+    auto className = winrt::get_class_name(element);
+    if (className == L"Taskbar.TaskListButton" ||
+        className == L"SystemTray.SystemTrayFrame") {
+        return false;
+    }
+
+    if (ContainsCaseInsensitive(std::wstring_view(className), L"startbutton")) {
+        return true;
+    }
+
+    auto name = element.Name();
+    if (ContainsCaseInsensitive(std::wstring_view(name), L"startbutton")) {
+        return true;
+    }
+
+    auto automationId = AutomationProperties::GetAutomationId(element);
+    if (ContainsCaseInsensitive(std::wstring_view(automationId),
+                                L"startbutton")) {
+        return true;
+    }
+
+    return false;
+}
+
+bool SubtreeHasStartButton(FrameworkElement const& element, int depth) {
+    if (!element || depth < 0) {
+        return false;
+    }
+
+    auto className = winrt::get_class_name(element);
+    if (className == L"Taskbar.TaskListButton" ||
+        className == L"SystemTray.SystemTrayFrame") {
+        return false;
+    }
+
+    if (IsStartButtonElement(element)) {
+        return true;
+    }
+
+    if (depth == 0) {
+        return false;
+    }
+
+    int count = Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < count; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(element, i)
+                         .try_as<FrameworkElement>();
+        if (child && SubtreeHasStartButton(child, depth - 1)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void SetCollapsedState(UIElement const& element, bool collapse) {
+    if (!element) {
+        return;
+    }
+
+    if (collapse) {
+        if (element.Visibility() != Visibility::Collapsed) {
+            element.Visibility(Visibility::Collapsed);
+        }
+    } else {
+        if (element.ReadLocalValue(UIElement::VisibilityProperty()) !=
+            DependencyProperty::UnsetValue()) {
+            element.ClearValue(UIElement::VisibilityProperty());
+        }
+    }
+}
+
+void ApplyAppearance(XamlRoot xamlRoot) {
+    if (!xamlRoot) {
+        return;
+    }
+
+    FrameworkElement content = xamlRoot.Content().try_as<FrameworkElement>();
+    if (!content) {
+        return;
+    }
+
+    FrameworkElement taskbarFrame = FindTaskbarFrame(content);
+    if (!taskbarFrame) {
+        return;
+    }
+
+    TrackTaskbarXamlRoot(xamlRoot);
+
+    FrameworkElement rootGrid = FindChildByName(taskbarFrame, L"RootGrid");
+
+    // 1. Taskbar transparency & top border line.
+    if (rootGrid) {
+        if (FrameworkElement backgroundControl =
+                FindChildByName(rootGrid, L"BackgroundControl")) {
+            bool defaultOpacity =
+                g_unloading || g_settings.taskbarOpacity >= 100;
+            if (defaultOpacity) {
+                if (backgroundControl.ReadLocalValue(
+                        UIElement::OpacityProperty()) !=
+                    DependencyProperty::UnsetValue()) {
+                    backgroundControl.ClearValue(UIElement::OpacityProperty());
+                }
+            } else {
+                double targetOpacity =
+                    std::clamp(g_settings.taskbarOpacity, 0, 100) / 100.0;
+                if (std::abs(backgroundControl.Opacity() - targetOpacity) >
+                    0.001) {
+                    backgroundControl.Opacity(targetOpacity);
+                }
+            }
+
+            if (FrameworkElement backgroundStroke =
+                    FindDescendantByName(backgroundControl, L"BackgroundStroke")) {
+                bool hideBorder =
+                    !g_unloading && (g_settings.hideTaskbarBorder ||
+                                     g_settings.taskbarOpacity == 0);
+                SetCollapsedState(backgroundStroke, hideBorder);
+            }
+        }
+    }
+
+    // 2. Hide Start button.
+    bool hideStart = !g_unloading && g_settings.hideStartButton;
+    if (rootGrid) {
+        if (FrameworkElement repeater =
+                FindChildByName(rootGrid, L"TaskbarFrameRepeater")) {
+            EnumChildElements(repeater, [hideStart](FrameworkElement child) {
+                if (SubtreeHasStartButton(child, 3)) {
+                    SetCollapsedState(child, hideStart);
+                }
+                return false;
+            });
+        }
+    }
+
+    // 3. Hide System Tray (keep in visual tree so secondary taskbars remain
+    // identifiable in later stages).
+    bool hideTray = !g_unloading && g_settings.hideSystemTray;
+    if (auto systemTrayItem = FindSystemTrayItem(taskbarFrame)) {
+        SetCollapsedState(systemTrayItem, hideTray);
+    } else if (auto systemTrayFrame = FindSystemTrayFrame(content)) {
+        SetCollapsedState(systemTrayFrame, hideTray);
+    }
+}
+
+void ApplyAppearanceAll() {
+    std::erase_if(g_knownTaskbarXamlRoots,
+                  [](const auto& ref) { return !ref.get(); });
+
+    for (const auto& ref : g_knownTaskbarXamlRoots) {
+        if (auto xamlRoot = ref.get()) {
+            try {
+                ApplyAppearance(xamlRoot);
+            } catch (...) {
+                HRESULT hr = winrt::to_hresult();
+                Wh_Log(L"ApplyAppearance error %08X", hr);
+            }
+        }
+    }
+}
+
+void RemoveExpiredQueuedAppearances() {
+    std::erase_if(g_applyAppearanceQueued,
+                  [](const auto& ref) { return !ref.get(); });
+}
+
+void RemoveQueuedAppearance(XamlRoot xamlRoot) {
+    std::erase_if(g_applyAppearanceQueued, [&xamlRoot](const auto& ref) {
+        auto queued = ref.get();
+        return !queued || queued == xamlRoot;
+    });
+}
+
+struct QueuedApplyGuard {
+    QueuedApplyGuard() { g_queuedApplyCount++; }
+    QueuedApplyGuard(const QueuedApplyGuard&) { g_queuedApplyCount++; }
+    ~QueuedApplyGuard() { g_queuedApplyCount--; }
+};
+
+void QueueApplyAppearance(FrameworkElement element) {
+    auto xamlRoot = element.XamlRoot();
+    if (!xamlRoot) {
+        return;
+    }
+
+    TrackTaskbarXamlRoot(xamlRoot);
+    RemoveExpiredQueuedAppearances();
+
+    for (const auto& ref : g_applyAppearanceQueued) {
+        if (ref.get() == xamlRoot) {
+            return;
+        }
+    }
+
+    auto xamlRootWeak = winrt::make_weak(xamlRoot);
+    g_applyAppearanceQueued.push_back(xamlRootWeak);
+
+    try {
+        auto asyncOperation = element.Dispatcher().TryRunAsync(
+            winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
+            [xamlRootWeak, guard = QueuedApplyGuard{}]() {
+                auto xamlRoot = xamlRootWeak.get();
+                if (!xamlRoot) {
+                    RemoveExpiredQueuedAppearances();
+                    return;
+                }
+
+                RemoveQueuedAppearance(xamlRoot);
+
+                try {
+                    ApplyAppearance(xamlRoot);
+                } catch (...) {
+                    HRESULT hr = winrt::to_hresult();
+                    Wh_Log(L"ApplyAppearance error %08X", hr);
+                }
+            });
+
+        if (asyncOperation.Status() ==
+                winrt::Windows::Foundation::AsyncStatus::Completed &&
+            !asyncOperation.GetResults()) {
+            if (auto queued = xamlRootWeak.get()) {
+                RemoveQueuedAppearance(queued);
+            } else {
+                RemoveExpiredQueuedAppearances();
+            }
+        }
+    } catch (...) {
+        RemoveQueuedAppearance(xamlRoot);
+        HRESULT hr = winrt::to_hresult();
+        Wh_Log(L"QueueApplyAppearance error %08X", hr);
+    }
+}
+
+using TaskbarFrame_MeasureOverride_t =
+    int(WINAPI*)(void* pThis,
+                 winrt::Windows::Foundation::Size size,
+                 winrt::Windows::Foundation::Size* resultSize);
+TaskbarFrame_MeasureOverride_t TaskbarFrame_MeasureOverride_Original;
+int WINAPI TaskbarFrame_MeasureOverride_Hook(
+    void* pThis,
+    winrt::Windows::Foundation::Size size,
+    winrt::Windows::Foundation::Size* resultSize) {
+    g_hookCallCounter++;
+
+    FrameworkElement taskbarFrame = nullptr;
+    ((IUnknown*)pThis)
+        ->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                         winrt::put_abi(taskbarFrame));
+    if (taskbarFrame && !g_unloading) {
+        QueueApplyAppearance(taskbarFrame);
+    }
+
+    int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
+
+    g_hookCallCounter--;
+
+    return ret;
+}
+
+using SystemTrayFrame_MeasureOverride_t =
+    int(WINAPI*)(void* pThis,
+                 winrt::Windows::Foundation::Size size,
+                 winrt::Windows::Foundation::Size* resultSize);
+SystemTrayFrame_MeasureOverride_t SystemTrayFrame_MeasureOverride_Original;
+int WINAPI SystemTrayFrame_MeasureOverride_Hook(
+    void* pThis,
+    winrt::Windows::Foundation::Size size,
+    winrt::Windows::Foundation::Size* resultSize) {
+    g_hookCallCounter++;
+
+    if (!g_unloading && g_settings.hideSystemTray) {
+        FrameworkElement systemTrayFrame = nullptr;
+        ((IUnknown*)pThis)
+            ->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                             winrt::put_abi(systemTrayFrame));
+        if (systemTrayFrame) {
+            QueueApplyAppearance(systemTrayFrame);
+        }
+    }
+
+    int ret = SystemTrayFrame_MeasureOverride_Original(pThis, size, resultSize);
+
+    g_hookCallCounter--;
+
+    return ret;
+}
+
+using ExperienceToggleButton_UpdateVisualStates_t = void(WINAPI*)(void* pThis);
+ExperienceToggleButton_UpdateVisualStates_t
+    ExperienceToggleButton_UpdateVisualStates_Original;
+void WINAPI ExperienceToggleButton_UpdateVisualStates_Hook(void* pThis) {
+    g_hookCallCounter++;
+
+    ExperienceToggleButton_UpdateVisualStates_Original(pThis);
+
+    try {
+        void* toggleButtonIUnknownPtr = (void**)pThis + 2;
+        winrt::Windows::Foundation::IUnknown toggleButtonIUnknown;
+        winrt::copy_from_abi(toggleButtonIUnknown, toggleButtonIUnknownPtr);
+
+        auto toggleButtonElement =
+            toggleButtonIUnknown.try_as<FrameworkElement>();
+        if (toggleButtonElement && IsStartButtonElement(toggleButtonElement)) {
+            bool hideStart = !g_unloading && g_settings.hideStartButton;
+            SetCollapsedState(toggleButtonElement, hideStart);
+            if (!g_unloading) {
+                QueueApplyAppearance(toggleButtonElement);
+            }
+        }
+    } catch (...) {
+        HRESULT hr = winrt::to_hresult();
+        Wh_Log(L"ExperienceToggleButton error %08X", hr);
+    }
+
+    g_hookCallCounter--;
 }
 
 using CWindowTaskItem_GetWindow_t = HWND(WINAPI*)(void* pThis);
@@ -2317,9 +2817,90 @@ void LoadSettings() {
 
     g_settings.keysToEndTaskCtrl = Wh_GetIntSetting(L"keysToEndTask.Ctrl");
     g_settings.keysToEndTaskAlt = Wh_GetIntSetting(L"keysToEndTask.Alt");
+
+    g_settings.taskbarOpacity =
+        std::clamp(Wh_GetIntSetting(L"taskbarOpacity"), 0, 100);
+    g_settings.hideTaskbarBorder = Wh_GetIntSetting(L"hideTaskbarBorder");
+    g_settings.hideStartButton = Wh_GetIntSetting(L"hideStartButton");
+    g_settings.hideSystemTray = Wh_GetIntSetting(L"hideSystemTray");
 }
 
-bool HookTaskbarViewDllSymbols(HMODULE module) {
+VS_FIXEDFILEINFO* GetModuleVersionInfo(HMODULE hModule, UINT* puPtrLen) {
+    void* pFixedFileInfo = nullptr;
+    UINT uPtrLen = 0;
+
+    HRSRC hResource =
+        FindResource(hModule, MAKEINTRESOURCE(VS_VERSION_INFO), RT_VERSION);
+    if (hResource) {
+        HGLOBAL hGlobal = LoadResource(hModule, hResource);
+        if (hGlobal) {
+            void* pData = LockResource(hGlobal);
+            if (pData) {
+                if (!VerQueryValue(pData, L"\\", &pFixedFileInfo, &uPtrLen) ||
+                    uPtrLen == 0) {
+                    pFixedFileInfo = nullptr;
+                    uPtrLen = 0;
+                }
+            }
+        }
+    }
+
+    if (puPtrLen) {
+        *puPtrLen = uPtrLen;
+    }
+
+    return (VS_FIXEDFILEINFO*)pFixedFileInfo;
+}
+
+HMODULE GetTaskbarViewModuleHandle() {
+    HMODULE module = GetModuleHandle(L"Taskbar.View.dll");
+    if (!module) {
+        module = GetModuleHandle(L"ExplorerExtensions.dll");
+    }
+
+    return module;
+}
+
+HMODULE GetSystemTrayModuleHandle() {
+    HMODULE module = GetModuleHandle(L"SystemTray.dll");
+    if (!module) {
+        module = GetModuleHandle(L"Taskbar.View.dll");
+        if (module) {
+            // Starting with Taskbar.View.dll 2604.8002.200.6000, the SystemTray
+            // types moved out of Taskbar.View.dll into SystemTray.dll.
+            VS_FIXEDFILEINFO* fixedFileInfo =
+                GetModuleVersionInfo(module, nullptr);
+            WORD moduleMajor =
+                fixedFileInfo ? HIWORD(fixedFileInfo->dwFileVersionMS) : 0;
+            if (!moduleMajor || moduleMajor >= 2604) {
+                Wh_Log(L"Skipping Taskbar.View.dll version %d for SystemTray",
+                       moduleMajor);
+                module = nullptr;
+            }
+        }
+    }
+    if (!module) {
+        module = GetModuleHandle(L"ExplorerExtensions.dll");
+    }
+
+    return module;
+}
+
+bool HookSystemTraySymbols(HMODULE module) {
+    WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::SystemTrayFrame,struct winrt::Windows::UI::Xaml::IFrameworkElementOverrides>::MeasureOverride(struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
+            &SystemTrayFrame_MeasureOverride_Original,
+            SystemTrayFrame_MeasureOverride_Hook,
+            true,
+        },
+    };
+
+    return HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks));
+}
+
+bool HookTaskbarViewDllSymbols(HMODULE module,
+                               bool hookSystemTraySymbolsInline) {
     // Taskbar.View.dll
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
         {
@@ -2363,9 +2944,50 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             &ITaskGroup_IsRunning_Original,
             ITaskGroup_IsRunning_Hook,
         },
+
+        // Stage 1: appearance hooks (optional so volume/close still work if
+        // missing).
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Windows::UI::Xaml::IFrameworkElementOverrides>::MeasureOverride(struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
+            &TaskbarFrame_MeasureOverride_Original,
+            TaskbarFrame_MeasureOverride_Hook,
+            true,
+        },
+        {
+            {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateVisualStates(void))"},
+            &ExperienceToggleButton_UpdateVisualStates_Original,
+            ExperienceToggleButton_UpdateVisualStates_Hook,
+            true,
+        },
     };
 
-    return HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks));
+    WindhawkUtils::SYMBOL_HOOK systemTrayHook = {
+        {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::SystemTray::implementation::SystemTrayFrame,struct winrt::Windows::UI::Xaml::IFrameworkElementOverrides>::MeasureOverride(struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
+        &SystemTrayFrame_MeasureOverride_Original,
+        SystemTrayFrame_MeasureOverride_Hook,
+        true,
+    };
+
+    using COMBINED_SH = WindhawkUtils::SYMBOL_HOOK;
+    COMBINED_SH allHooks[ARRAYSIZE(symbolHooks) + 1];
+    int index = 0;
+    for (auto& hook : symbolHooks) {
+        allHooks[index++] = std::move(hook);
+    }
+    if (hookSystemTraySymbolsInline) {
+        allHooks[index++] = std::move(systemTrayHook);
+    }
+
+    if (!HookSymbols(module, allHooks, index)) {
+        return false;
+    }
+
+    g_appearanceSymbolsOk = TaskbarFrame_MeasureOverride_Original != nullptr;
+    if (!g_appearanceSymbolsOk) {
+        Wh_Log(L"TaskbarFrame::MeasureOverride not found, appearance hooks disabled");
+    }
+
+    return true;
 }
 
 bool HookTaskbarDllSymbols() {
@@ -2484,21 +3106,28 @@ bool HookTaskbarDllSymbols() {
     return true;
 }
 
-HMODULE GetTaskbarViewModuleHandle() {
-    HMODULE module = GetModuleHandle(L"Taskbar.View.dll");
-    if (!module) {
-        module = GetModuleHandle(L"ExplorerExtensions.dll");
+void HandleLoadedModuleIfSystemTrayOrTaskbarView(HMODULE module,
+                                                 LPCWSTR lpLibFileName) {
+    if (!g_systemTrayModuleHooked && GetSystemTrayModuleHandle() == module &&
+        module != GetTaskbarViewModuleHandle() &&
+        !g_systemTrayModuleHooked.exchange(true)) {
+        Wh_Log(L"Loaded %s", lpLibFileName);
+
+        if (HookSystemTraySymbols(module)) {
+            Wh_ApplyHookOperations();
+        }
     }
 
-    return module;
-}
-
-void HandleLoadedModuleIfTaskbarView(HMODULE module, LPCWSTR lpLibFileName) {
     if (!g_taskbarViewDllLoaded && GetTaskbarViewModuleHandle() == module &&
         !g_taskbarViewDllLoaded.exchange(true)) {
         Wh_Log(L"Loaded %s", lpLibFileName);
 
-        if (HookTaskbarViewDllSymbols(module)) {
+        bool hookSystemTraySymbolsInline =
+            !g_systemTrayModuleHooked &&
+            GetSystemTrayModuleHandle() == module &&
+            !g_systemTrayModuleHooked.exchange(true);
+
+        if (HookTaskbarViewDllSymbols(module, hookSystemTraySymbolsInline)) {
             Wh_ApplyHookOperations();
         }
     }
@@ -2511,10 +3140,29 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName,
                                    DWORD dwFlags) {
     HMODULE module = LoadLibraryExW_Original(lpLibFileName, hFile, dwFlags);
     if (module) {
-        HandleLoadedModuleIfTaskbarView(module, lpLibFileName);
+        HandleLoadedModuleIfSystemTrayOrTaskbarView(module, lpLibFileName);
     }
 
     return module;
+}
+
+void TriggerTaskbarRelayout(HWND hTaskbarWnd) {
+    // Triggers a light layout pass on the taskbar so MeasureOverride fires
+    // right away for appearance initialization.
+    SendNotifyMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE,
+                      0);
+    EnumThreadWindows(
+        GetWindowThreadProcessId(hTaskbarWnd, nullptr),
+        [](HWND hWnd, LPARAM lParam) -> BOOL {
+            WCHAR szClassName[32];
+            if (GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) &&
+                (_wcsicmp(szClassName, L"Shell_TrayWnd") == 0 ||
+                 _wcsicmp(szClassName, L"Shell_SecondaryTrayWnd") == 0)) {
+                SetWindowRgn(hWnd, nullptr, TRUE);
+            }
+            return TRUE;
+        },
+        0);
 }
 
 BOOL Wh_ModInit() {
@@ -2526,9 +3174,23 @@ BOOL Wh_ModInit() {
         return FALSE;
     }
 
+    if (HMODULE systemTrayModule = GetSystemTrayModuleHandle()) {
+        if (systemTrayModule != GetTaskbarViewModuleHandle()) {
+            g_systemTrayModuleHooked = true;
+            HookSystemTraySymbols(systemTrayModule);
+        }
+    }
+
     if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
         g_taskbarViewDllLoaded = true;
-        if (!HookTaskbarViewDllSymbols(taskbarViewModule)) {
+        bool hookSystemTraySymbolsInline =
+            !g_systemTrayModuleHooked &&
+            GetSystemTrayModuleHandle() == taskbarViewModule;
+        if (hookSystemTraySymbolsInline) {
+            g_systemTrayModuleHooked = true;
+        }
+        if (!HookTaskbarViewDllSymbols(taskbarViewModule,
+                                       hookSystemTraySymbolsInline)) {
             return FALSE;
         }
     } else {
@@ -2555,21 +3217,68 @@ BOOL Wh_ModInit() {
 void Wh_ModAfterInit() {
     Wh_Log(L">");
 
-    if (!g_taskbarViewDllLoaded) {
-        if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
-            if (!g_taskbarViewDllLoaded.exchange(true)) {
-                Wh_Log(L"Got Taskbar.View.dll");
+    if (!g_systemTrayModuleHooked) {
+        if (HMODULE systemTrayModule = GetSystemTrayModuleHandle()) {
+            if (systemTrayModule != GetTaskbarViewModuleHandle() &&
+                !g_systemTrayModuleHooked.exchange(true)) {
+                Wh_Log(L"Got system tray module");
 
-                if (HookTaskbarViewDllSymbols(taskbarViewModule)) {
+                if (HookSystemTraySymbols(systemTrayModule)) {
                     Wh_ApplyHookOperations();
                 }
             }
         }
     }
+
+    if (!g_taskbarViewDllLoaded) {
+        if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
+            if (!g_taskbarViewDllLoaded.exchange(true)) {
+                Wh_Log(L"Got Taskbar.View.dll");
+
+                bool hookSystemTraySymbolsInline =
+                    !g_systemTrayModuleHooked &&
+                    GetSystemTrayModuleHandle() == taskbarViewModule &&
+                    !g_systemTrayModuleHooked.exchange(true);
+
+                if (HookTaskbarViewDllSymbols(taskbarViewModule,
+                                              hookSystemTraySymbolsInline)) {
+                    Wh_ApplyHookOperations();
+                }
+            }
+        }
+    }
+
+    if (g_appearanceSymbolsOk) {
+        if (HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd()) {
+            TriggerTaskbarRelayout(hTaskbarWnd);
+        }
+    }
+}
+
+void Wh_ModBeforeUninit() {
+    Wh_Log(L">");
+
+    g_unloading = true;
+
+    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+    if (hTaskbarWnd) {
+        RunFromWindowThread(
+            hTaskbarWnd,
+            [](void*) { ApplyAppearanceAll(); },
+            nullptr);
+    }
 }
 
 void Wh_ModUninit() {
     Wh_Log(L">");
+
+    while (g_hookCallCounter > 0) {
+        Sleep(100);
+    }
+
+    while (g_queuedApplyCount > 0) {
+        Sleep(100);
+    }
 
     TouchpadThreadUninit();
 
@@ -2586,6 +3295,8 @@ void Wh_ModUninit() {
         RunFromWindowThread(
             hTaskbarWnd,
             [](void*) {
+                g_knownTaskbarXamlRoots.clear();
+                g_applyAppearanceQueued.clear();
                 HideVolumeTooltip();
                 SndVolUninit();
                 g_touchpadHover.element = nullptr;
@@ -2603,5 +3314,13 @@ void Wh_ModSettingsChanged() {
         TouchpadThreadInit();
     } else {
         TouchpadThreadUninit();
+    }
+
+    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+    if (hTaskbarWnd) {
+        RunFromWindowThread(
+            hTaskbarWnd,
+            [](void*) { ApplyAppearanceAll(); },
+            nullptr);
     }
 }
