@@ -1,8 +1,8 @@
 // ==WindhawkMod==
-// @id              taskbar-adjust
-// @name            Windows 11 Taskbar adjust
+// @id              taskbar-enhanced
+// @name            Windows 11 Taskbar Enhanced
 // @description     Scroll for per-app volume, middle click to close, transparent taskbar, hidden Start/Tray, macOS Dock hover animation, and vertical taskbar
-// @version         1.5
+// @version         1.7
 // @author          Jun-Jv
 // @include         explorer.exe
 // @include         StartMenuExperienceHost.exe
@@ -331,6 +331,18 @@ enum class StartMenuAlignment {
     bottom,
 };
 
+enum class DockAnimationType {
+    cosine,
+    linear,
+    exponential,
+};
+
+enum class DockExcludeSystemButtonsMode {
+    all,
+    excludeStart,
+    appsOnly,
+};
+
 enum class Target {
     Explorer,
     StartMenuExperienceHost,
@@ -339,12 +351,11 @@ enum class Target {
 };
 
 struct {
-    // --- Các trường gốc của taskbar-adjust ---
     int volumeChangeStep;
     bool ctrlClickToMute;
     bool ctrlMiddleClickToMute;
-    bool ctrlScrollVolumeChange;
-    bool touchpadScroll;
+    std::atomic<bool> ctrlScrollVolumeChange;
+    std::atomic<bool> touchpadScroll;
     bool terseFormat;
     std::optional<winrt::Windows::UI::Color> tooltipColor;
     bool noAutomaticMuteToggle;
@@ -357,7 +368,7 @@ struct {
     bool hideStartButton;
     bool hideSystemTray;
     bool dockAnimationEnabled;
-    int dockAnimationType;
+    DockAnimationType dockAnimationType;
     double dockMaxScale;
     int dockEffectRadius;
     double dockSpacingFactor;
@@ -365,7 +376,7 @@ struct {
     double dockFocusDuration;
     bool dockDisableVerticalBounce;
     bool dockTaskbarLabelsMode;
-    int dockExcludeSystemButtonsMode;
+    DockExcludeSystemButtonsMode dockExcludeSystemButtonsMode;
     double dockLerpSpeed;
     bool dockDisableBounce;
 
@@ -417,6 +428,7 @@ constexpr int kAutoHideTriggerWidth = 2;
 
 std::atomic<bool> g_applyingSettings;
 std::atomic<bool> g_pendingMeasureOverride;
+HANDLE g_measureOverrideEvent;
 
 int g_originalTaskbarHeight;
 bool g_inSystemTrayController_UpdateFrameSize;
@@ -429,12 +441,6 @@ bool g_inHoverFlyoutController_UpdateFlyoutWindowPosition;
 HWND g_notificationCenterWnd;
 
 std::vector<winrt::weak_ref<XamlRoot>> g_notifyIconsUpdated;
-
-// XamlRoots (taskbars) that already have a deferred ApplyStyle queued, used to
-// coalesce redundant applies.
-std::vector<winrt::weak_ref<XamlRoot>> g_applyStyleQueued;
-
-std::atomic<int> g_queuedApplyStyleCount;
 
 using FrameworkElementLoadedEventRevoker = winrt::impl::event_revoker<
     IFrameworkElement,
@@ -467,7 +473,18 @@ std::atomic<bool> g_taskbarViewDllLoaded;
 std::atomic<bool> g_systemTrayModuleHooked;
 std::atomic<bool> g_unloading;
 std::atomic<int> g_hookCallCounter;
-std::atomic<int> g_queuedApplyCount;
+std::atomic<int> g_queuedTaskbarUpdateCount;
+
+struct HookCallCounterGuard {
+    HookCallCounterGuard() {
+        g_hookCallCounter.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~HookCallCounterGuard() {
+        g_hookCallCounter.fetch_sub(1, std::memory_order_release);
+    }
+    HookCallCounterGuard(const HookCallCounterGuard&) = delete;
+    HookCallCounterGuard& operator=(const HookCallCounterGuard&) = delete;
+};
 
 // True if all the symbols needed by optional modules exist.
 bool g_closeSymbolsOk;
@@ -525,18 +542,12 @@ void SndVolUninit() {
     }
 }
 
-// Callback type for processing audio sessions.
-// Returns true to continue iterating, false to stop.
-using AudioSessionCallback =
-    std::function<bool(DWORD pid, IAudioSessionControl2* sessionControl)>;
-
-// Iterates over all audio sessions of the default render device.
-// Returns true if at least one session was processed.
-bool ForEachAudioSession(const AudioSessionCallback& callback) {
+// Returns the default render device's audio session enumerator.
+winrt::com_ptr<IAudioSessionEnumerator> GetDefaultAudioSessionEnumerator() {
     if (!g_pDeviceEnumerator) {
         SndVolInit();
         if (!g_pDeviceEnumerator) {
-            return false;
+            return nullptr;
         }
     }
 
@@ -544,24 +555,36 @@ bool ForEachAudioSession(const AudioSessionCallback& callback) {
     HRESULT hr = g_pDeviceEnumerator->GetDefaultAudioEndpoint(
         eRender, eConsole, defaultDevice.put());
     if (FAILED(hr)) {
-        return false;
+        return nullptr;
     }
 
     winrt::com_ptr<IAudioSessionManager2> sessionManager;
     hr = defaultDevice->Activate(XIID_IAudioSessionManager2, CLSCTX_ALL, NULL,
                                  sessionManager.put_void());
     if (FAILED(hr)) {
-        return false;
+        return nullptr;
     }
 
     winrt::com_ptr<IAudioSessionEnumerator> sessionEnumerator;
     hr = sessionManager->GetSessionEnumerator(sessionEnumerator.put());
     if (FAILED(hr)) {
+        return nullptr;
+    }
+
+    return sessionEnumerator;
+}
+
+// Iterates over all non-system audio sessions in the given enumerator.
+// Callback returns true to continue iterating, false to stop.
+template <typename Callback>
+bool ForEachAudioSessionInEnumerator(IAudioSessionEnumerator* sessionEnumerator,
+                                     Callback&& callback) {
+    if (!sessionEnumerator) {
         return false;
     }
 
     int sessionCount = 0;
-    hr = sessionEnumerator->GetCount(&sessionCount);
+    HRESULT hr = sessionEnumerator->GetCount(&sessionCount);
     if (FAILED(hr)) {
         return false;
     }
@@ -637,7 +660,9 @@ std::wstring GetProcessCommandLine(HANDLE hProcess) {
 
 // Find Chromium's audio subprocess for a given parent process.
 // Returns the audio subprocess PID or 0 if not found.
-DWORD FindChromiumAudioSubprocessUncached(DWORD parentPID) {
+DWORD FindChromiumAudioSubprocessUncached(
+    DWORD parentPID,
+    IAudioSessionEnumerator* sessionEnumerator) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
         return 0;
@@ -713,15 +738,16 @@ DWORD FindChromiumAudioSubprocessUncached(DWORD parentPID) {
     }
 
     DWORD rendererAudioPID = 0;
-    ForEachAudioSession([&](DWORD sessionPID, IAudioSessionControl2*) {
-        for (DWORD pid : rendererPIDs) {
-            if (sessionPID == pid) {
-                rendererAudioPID = pid;
-                return false;  // Stop iterating.
+    ForEachAudioSessionInEnumerator(
+        sessionEnumerator, [&](DWORD sessionPID, IAudioSessionControl2*) {
+            for (DWORD pid : rendererPIDs) {
+                if (sessionPID == pid) {
+                    rendererAudioPID = pid;
+                    return false;  // Stop iterating.
+                }
             }
-        }
-        return true;  // Continue iterating.
-    });
+            return true;  // Continue iterating.
+        });
     return rendererAudioPID;
 }
 
@@ -734,7 +760,8 @@ std::unordered_map<DWORD, ChromiumAudioSubprocessCache>
     g_chromiumAudioSubprocessCache;
 constexpr ULONGLONG kChromiumCacheTTL = 5000;  // 5 seconds.
 
-DWORD FindChromiumAudioSubprocess(DWORD parentPID) {
+DWORD FindChromiumAudioSubprocess(DWORD parentPID,
+                                  IAudioSessionEnumerator* sessionEnumerator) {
     ULONGLONG now = GetTickCount64();
 
     auto it = g_chromiumAudioSubprocessCache.find(parentPID);
@@ -744,15 +771,18 @@ DWORD FindChromiumAudioSubprocess(DWORD parentPID) {
         }
     }
 
-    DWORD audioSubprocessPID = FindChromiumAudioSubprocessUncached(parentPID);
+    DWORD audioSubprocessPID =
+        FindChromiumAudioSubprocessUncached(parentPID, sessionEnumerator);
 
-    // Clean up expired entries.
-    for (auto cacheIt = g_chromiumAudioSubprocessCache.begin();
-         cacheIt != g_chromiumAudioSubprocessCache.end();) {
-        if (now - cacheIt->second.timestamp >= kChromiumCacheTTL) {
-            cacheIt = g_chromiumAudioSubprocessCache.erase(cacheIt);
-        } else {
-            ++cacheIt;
+    // Clean up expired entries only when the cache grows beyond a small cap.
+    if (g_chromiumAudioSubprocessCache.size() > 32) {
+        for (auto cacheIt = g_chromiumAudioSubprocessCache.begin();
+             cacheIt != g_chromiumAudioSubprocessCache.end();) {
+            if (now - cacheIt->second.timestamp >= kChromiumCacheTTL) {
+                cacheIt = g_chromiumAudioSubprocessCache.erase(cacheIt);
+            } else {
+                ++cacheIt;
+            }
         }
     }
 
@@ -767,127 +797,148 @@ struct AppVolumeResult {
 };
 
 // Adjust volume for all audio sessions matching the given process ID.
-std::optional<AppVolumeResult> AdjustAppVolumeForPID(DWORD targetPID,
-                                                     float fVolumeAdd) {
+std::optional<AppVolumeResult> AdjustAppVolumeForPID(
+    IAudioSessionEnumerator* sessionEnumerator,
+    DWORD targetPID,
+    float fVolumeAdd) {
     std::optional<AppVolumeResult> result;
 
-    ForEachAudioSession([&](DWORD pid, IAudioSessionControl2* sessionControl) {
-        if (pid != targetPID) {
-            return true;
-        }
-
-        winrt::com_ptr<ISimpleAudioVolume> vol;
-        if (FAILED(sessionControl->QueryInterface(__uuidof(ISimpleAudioVolume),
-                                                  vol.put_void()))) {
-            return true;
-        }
-
-        float currentVolume = 0.0f;
-        HRESULT hr = vol->GetMasterVolume(&currentVolume);
-        if (FAILED(hr)) {
-            return true;
-        }
-
-        float newVolume = currentVolume + fVolumeAdd;
-        if (newVolume < 0.0f) {
-            newVolume = 0.0f;
-        } else if (newVolume > 1.0f) {
-            newVolume = 1.0f;
-        }
-
-        hr = vol->SetMasterVolume(newVolume, NULL);
-        if (SUCCEEDED(hr)) {
-            AppVolumeResult r;
-            r.volume = (int)(newVolume * 100.0f + 0.5f);
-
-            if (!g_settings.noAutomaticMuteToggle) {
-                if (newVolume < 0.005f) {
-                    vol->SetMute(TRUE, NULL);
-                    r.muted = true;
-                } else {
-                    vol->SetMute(FALSE, NULL);
-                    r.muted = false;
-                }
-            } else {
-                BOOL isMuted = FALSE;
-                r.muted = SUCCEEDED(vol->GetMute(&isMuted)) && isMuted;
+    ForEachAudioSessionInEnumerator(
+        sessionEnumerator, [&](DWORD pid, IAudioSessionControl2* sessionControl) {
+            if (pid != targetPID) {
+                return true;
             }
 
-            result = r;
-        }
+            winrt::com_ptr<ISimpleAudioVolume> vol;
+            if (FAILED(sessionControl->QueryInterface(
+                    __uuidof(ISimpleAudioVolume), vol.put_void()))) {
+                return true;
+            }
 
-        return true;
-    });
+            float currentVolume = 0.0f;
+            HRESULT hr = vol->GetMasterVolume(&currentVolume);
+            if (FAILED(hr)) {
+                return true;
+            }
+
+            float newVolume = currentVolume + fVolumeAdd;
+            if (newVolume < 0.0f) {
+                newVolume = 0.0f;
+            } else if (newVolume > 1.0f) {
+                newVolume = 1.0f;
+            }
+
+            hr = vol->SetMasterVolume(newVolume, NULL);
+            if (SUCCEEDED(hr)) {
+                AppVolumeResult r;
+                r.volume = (int)(newVolume * 100.0f + 0.5f);
+
+                if (!g_settings.noAutomaticMuteToggle) {
+                    if (newVolume < 0.005f) {
+                        vol->SetMute(TRUE, NULL);
+                        r.muted = true;
+                    } else {
+                        vol->SetMute(FALSE, NULL);
+                        r.muted = false;
+                    }
+                } else {
+                    BOOL isMuted = FALSE;
+                    r.muted = SUCCEEDED(vol->GetMute(&isMuted)) && isMuted;
+                }
+
+                result = r;
+            }
+
+            return true;
+        });
 
     return result;
 }
 
 std::optional<AppVolumeResult> AdjustAppVolume(DWORD targetPID,
                                                float fVolumeAdd) {
-    auto result = AdjustAppVolumeForPID(targetPID, fVolumeAdd);
+    auto sessionEnumerator = GetDefaultAudioSessionEnumerator();
+    if (!sessionEnumerator) {
+        return std::nullopt;
+    }
+
+    auto result = AdjustAppVolumeForPID(sessionEnumerator.get(), targetPID,
+                                        fVolumeAdd);
     if (result) {
         return result;
     }
 
-    DWORD audioSubprocessPID = FindChromiumAudioSubprocess(targetPID);
+    DWORD audioSubprocessPID =
+        FindChromiumAudioSubprocess(targetPID, sessionEnumerator.get());
     if (audioSubprocessPID) {
-        result = AdjustAppVolumeForPID(audioSubprocessPID, fVolumeAdd);
+        result = AdjustAppVolumeForPID(sessionEnumerator.get(),
+                                       audioSubprocessPID, fVolumeAdd);
     }
 
     return result;
 }
 
 // Toggle mute state for a process.
-std::optional<AppVolumeResult> ToggleAppMuteForPID(DWORD targetPID) {
+std::optional<AppVolumeResult> ToggleAppMuteForPID(
+    IAudioSessionEnumerator* sessionEnumerator,
+    DWORD targetPID) {
     std::optional<AppVolumeResult> result;
 
-    ForEachAudioSession([&](DWORD pid, IAudioSessionControl2* sessionControl) {
-        if (pid != targetPID) {
-            return true;
-        }
-
-        winrt::com_ptr<ISimpleAudioVolume> vol;
-        if (FAILED(sessionControl->QueryInterface(__uuidof(ISimpleAudioVolume),
-                                                  vol.put_void()))) {
-            return true;
-        }
-
-        BOOL isMuted = FALSE;
-        HRESULT hr = vol->GetMute(&isMuted);
-        if (FAILED(hr)) {
-            return true;
-        }
-
-        hr = vol->SetMute(!isMuted, NULL);
-        if (SUCCEEDED(hr)) {
-            AppVolumeResult r;
-            r.muted = !isMuted;
-
-            float currentVolume = 0.0f;
-            if (SUCCEEDED(vol->GetMasterVolume(&currentVolume))) {
-                r.volume = (int)(currentVolume * 100.0f + 0.5f);
-            } else {
-                r.volume = 0;
+    ForEachAudioSessionInEnumerator(
+        sessionEnumerator, [&](DWORD pid, IAudioSessionControl2* sessionControl) {
+            if (pid != targetPID) {
+                return true;
             }
 
-            result = r;
-        }
+            winrt::com_ptr<ISimpleAudioVolume> vol;
+            if (FAILED(sessionControl->QueryInterface(
+                    __uuidof(ISimpleAudioVolume), vol.put_void()))) {
+                return true;
+            }
 
-        return true;
-    });
+            BOOL isMuted = FALSE;
+            HRESULT hr = vol->GetMute(&isMuted);
+            if (FAILED(hr)) {
+                return true;
+            }
+
+            hr = vol->SetMute(!isMuted, NULL);
+            if (SUCCEEDED(hr)) {
+                AppVolumeResult r;
+                r.muted = !isMuted;
+
+                float currentVolume = 0.0f;
+                if (SUCCEEDED(vol->GetMasterVolume(&currentVolume))) {
+                    r.volume = (int)(currentVolume * 100.0f + 0.5f);
+                } else {
+                    r.volume = 0;
+                }
+
+                result = r;
+            }
+
+            return true;
+        });
 
     return result;
 }
 
 std::optional<AppVolumeResult> ToggleAppMute(DWORD targetPID) {
-    auto result = ToggleAppMuteForPID(targetPID);
+    auto sessionEnumerator = GetDefaultAudioSessionEnumerator();
+    if (!sessionEnumerator) {
+        return std::nullopt;
+    }
+
+    auto result = ToggleAppMuteForPID(sessionEnumerator.get(), targetPID);
     if (result) {
         return result;
     }
 
-    DWORD audioSubprocessPID = FindChromiumAudioSubprocess(targetPID);
+    DWORD audioSubprocessPID =
+        FindChromiumAudioSubprocess(targetPID, sessionEnumerator.get());
     if (audioSubprocessPID) {
-        result = ToggleAppMuteForPID(audioSubprocessPID);
+        result =
+            ToggleAppMuteForPID(sessionEnumerator.get(), audioSubprocessPID);
     }
 
     return result;
@@ -950,9 +1001,9 @@ bool RunFromWindowThread(HWND hWnd,
 // Shared XAML visual tree helpers (reused by appearance, dock, and vertical).
 // ---------------------------------------------------------------------------
 
-FrameworkElement EnumChildElements(
-    FrameworkElement element,
-    std::function<bool(FrameworkElement)> enumCallback) {
+template <typename Callback>
+FrameworkElement EnumChildElements(FrameworkElement const& element,
+                                   Callback&& enumCallback) {
     if (!element) {
         return nullptr;
     }
@@ -973,17 +1024,76 @@ FrameworkElement EnumChildElements(
     return nullptr;
 }
 
-FrameworkElement FindChildByName(FrameworkElement element, PCWSTR name) {
-    return EnumChildElements(element, [name](FrameworkElement child) {
+FrameworkElement FindChildByName(FrameworkElement const& element, PCWSTR name) {
+    return EnumChildElements(element, [name](FrameworkElement const& child) {
         return child.Name() == name;
     });
 }
 
-FrameworkElement FindChildByClassName(FrameworkElement element,
+FrameworkElement FindChildByClassName(FrameworkElement const& element,
                                       PCWSTR className) {
-    return EnumChildElements(element, [className](FrameworkElement child) {
-        return winrt::get_class_name(child) == className;
-    });
+    return EnumChildElements(
+        element, [className](FrameworkElement const& child) {
+            return winrt::get_class_name(child) == className;
+        });
+}
+
+void ApplyRotateTransform(FrameworkElement const& element,
+                          double angle,
+                          winrt::Windows::Foundation::Point origin) {
+    if (auto existing =
+            element.RenderTransform().try_as<Media::RotateTransform>()) {
+        if (existing.Angle() != angle) {
+            existing.Angle(angle);
+        }
+    } else {
+        Media::RotateTransform transform;
+        transform.Angle(angle);
+        element.RenderTransform(transform);
+    }
+
+    if (element.RenderTransformOrigin() != origin) {
+        element.RenderTransformOrigin(origin);
+    }
+}
+
+inline wchar_t ToLowerAsciiFast(wchar_t c) {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A'))
+                                    : static_cast<wchar_t>(towlower(c));
+}
+
+bool ContainsCaseInsensitive(std::wstring_view haystack,
+                             std::wstring_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+
+    auto it = std::search(
+        haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+        [](wchar_t a, wchar_t b) {
+            return ToLowerAsciiFast(a) == ToLowerAsciiFast(b);
+        });
+    return it != haystack.end();
+}
+
+bool EqualsCaseInsensitive(std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (ToLowerAsciiFast(a[i]) != ToLowerAsciiFast(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EndsWithCaseInsensitive(std::wstring_view str, std::wstring_view suffix) {
+    if (str.size() < suffix.size()) {
+        return false;
+    }
+    return EqualsCaseInsensitive(str.substr(str.size() - suffix.size()),
+                                 suffix);
 }
 
 FrameworkElement FindDescendantByName(DependencyObject element, PCWSTR name) {
@@ -1015,15 +1125,14 @@ FrameworkElement FindTaskbarFrame(FrameworkElement content) {
     return FindChildByName(content, L"TaskbarFrame");
 }
 
-Controls::ContentControl FindSystemTrayItem(FrameworkElement taskbarFrame) {
-    FrameworkElement repeater = taskbarFrame;
-    if (!(repeater = FindChildByName(repeater, L"RootGrid")) ||
-        !(repeater = FindChildByName(repeater, L"TaskbarFrameRepeater"))) {
+Controls::ContentControl FindSystemTrayItemFromRepeater(
+    FrameworkElement const& repeater) {
+    if (!repeater) {
         return nullptr;
     }
 
     Controls::ContentControl systemTrayItem = nullptr;
-    EnumChildElements(repeater, [&systemTrayItem](FrameworkElement child) {
+    EnumChildElements(repeater, [&systemTrayItem](FrameworkElement const& child) {
         if (winrt::get_class_name(child) !=
             L"Taskbar.TaskbarExtensionElement") {
             return false;
@@ -1047,6 +1156,16 @@ Controls::ContentControl FindSystemTrayItem(FrameworkElement taskbarFrame) {
     return systemTrayItem;
 }
 
+Controls::ContentControl FindSystemTrayItem(FrameworkElement taskbarFrame) {
+    FrameworkElement repeater = taskbarFrame;
+    if (!(repeater = FindChildByName(repeater, L"RootGrid")) ||
+        !(repeater = FindChildByName(repeater, L"TaskbarFrameRepeater"))) {
+        return nullptr;
+    }
+
+    return FindSystemTrayItemFromRepeater(repeater);
+}
+
 FrameworkElement FindSystemTrayFrame(FrameworkElement content) {
     auto taskbarFrame = FindTaskbarFrame(content);
     if (taskbarFrame != content) {
@@ -1065,8 +1184,16 @@ FrameworkElement FindSystemTrayFrame(FrameworkElement content) {
 
 [[clang::no_destroy]] std::vector<winrt::weak_ref<XamlRoot>>
     g_knownTaskbarXamlRoots;
-[[clang::no_destroy]] std::vector<winrt::weak_ref<XamlRoot>>
-    g_applyAppearanceQueued;
+
+struct PendingTaskbarUpdate {
+    winrt::weak_ref<XamlRoot> xamlRoot;
+    bool applyStyle = false;
+    bool applyAppearance = false;
+};
+
+[[clang::no_destroy]] std::vector<PendingTaskbarUpdate> g_pendingTaskbarUpdates;
+
+bool ApplyStyleIfNeeded(XamlRoot xamlRoot);
 
 void TrackTaskbarXamlRoot(XamlRoot xamlRoot) {
     if (g_unloading || !xamlRoot) {
@@ -1085,16 +1212,9 @@ void TrackTaskbarXamlRoot(XamlRoot xamlRoot) {
     g_knownTaskbarXamlRoots.push_back(winrt::make_weak(xamlRoot));
 }
 
-bool ContainsCaseInsensitive(std::wstring_view haystack,
-                             std::wstring_view needle) {
-    if (needle.empty() || haystack.size() < needle.size()) {
-        return false;
-    }
-
-    auto it = std::search(
-        haystack.begin(), haystack.end(), needle.begin(), needle.end(),
-        [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); });
-    return it != haystack.end();
+bool HasAppearanceOverrides() {
+    return g_settings.taskbarOpacity < 100 || g_settings.hideTaskbarBorder ||
+           g_settings.hideStartButton || g_settings.hideSystemTray;
 }
 
 bool IsStartButtonElement(FrameworkElement const& element) {
@@ -1226,22 +1346,21 @@ void ApplyAppearance(XamlRoot xamlRoot) {
 
     // 2. Hide Start button.
     bool hideStart = !g_unloading && g_settings.hideStartButton;
-    if (rootGrid) {
-        if (FrameworkElement repeater =
-                FindChildByName(rootGrid, L"TaskbarFrameRepeater")) {
-            EnumChildElements(repeater, [hideStart](FrameworkElement child) {
-                if (SubtreeHasStartButton(child, 3)) {
-                    SetCollapsedState(child, hideStart);
-                }
-                return false;
-            });
-        }
+    FrameworkElement repeater =
+        rootGrid ? FindChildByName(rootGrid, L"TaskbarFrameRepeater") : nullptr;
+    if (repeater) {
+        EnumChildElements(repeater, [hideStart](FrameworkElement const& child) {
+            if (SubtreeHasStartButton(child, 3)) {
+                SetCollapsedState(child, hideStart);
+            }
+            return false;
+        });
     }
 
     // 3. Hide System Tray (keep in visual tree so secondary taskbars remain
     // identifiable in later stages).
     bool hideTray = !g_unloading && g_settings.hideSystemTray;
-    if (auto systemTrayItem = FindSystemTrayItem(taskbarFrame)) {
+    if (auto systemTrayItem = FindSystemTrayItemFromRepeater(repeater)) {
         SetCollapsedState(systemTrayItem, hideTray);
     } else if (auto systemTrayFrame = FindSystemTrayFrame(content)) {
         SetCollapsedState(systemTrayFrame, hideTray);
@@ -1264,59 +1383,105 @@ void ApplyAppearanceAll() {
     }
 }
 
-void RemoveExpiredQueuedAppearances() {
-    std::erase_if(g_applyAppearanceQueued,
-                  [](const auto& ref) { return !ref.get(); });
+void RemoveExpiredPendingTaskbarUpdates() {
+    std::erase_if(g_pendingTaskbarUpdates,
+                  [](const auto& entry) { return !entry.xamlRoot.get(); });
 }
 
-void RemoveQueuedAppearance(XamlRoot xamlRoot) {
-    std::erase_if(g_applyAppearanceQueued, [&xamlRoot](const auto& ref) {
-        auto queued = ref.get();
+void RemovePendingTaskbarUpdate(XamlRoot const& xamlRoot) {
+    std::erase_if(g_pendingTaskbarUpdates, [&xamlRoot](const auto& entry) {
+        auto queued = entry.xamlRoot.get();
         return !queued || queued == xamlRoot;
     });
 }
 
-struct QueuedApplyGuard {
-    QueuedApplyGuard() { g_queuedApplyCount++; }
-    QueuedApplyGuard(const QueuedApplyGuard&) { g_queuedApplyCount++; }
-    ~QueuedApplyGuard() { g_queuedApplyCount--; }
+// Counts the live copies of a queued callback, so the count drops to zero once
+// the dispatcher has run or dropped it.
+struct QueuedTaskbarUpdateGuard {
+    QueuedTaskbarUpdateGuard() { g_queuedTaskbarUpdateCount++; }
+    QueuedTaskbarUpdateGuard(const QueuedTaskbarUpdateGuard&) {
+        g_queuedTaskbarUpdateCount++;
+    }
+    ~QueuedTaskbarUpdateGuard() { g_queuedTaskbarUpdateCount--; }
 };
 
-void QueueApplyAppearance(FrameworkElement element) {
+// Defers style/appearance updates outside MeasureOverride to avoid
+// AG_E_LAYOUT_CYCLE and coalesces redundant requests per XamlRoot.
+void QueueTaskbarUpdate(FrameworkElement const& element,
+                        bool applyStyle,
+                        bool applyAppearance) {
+    if (!applyStyle && !applyAppearance) {
+        return;
+    }
+
     auto xamlRoot = element.XamlRoot();
     if (!xamlRoot) {
         return;
     }
 
-    TrackTaskbarXamlRoot(xamlRoot);
-    RemoveExpiredQueuedAppearances();
+    if (applyAppearance) {
+        TrackTaskbarXamlRoot(xamlRoot);
+    }
 
-    for (const auto& ref : g_applyAppearanceQueued) {
-        if (ref.get() == xamlRoot) {
+    RemoveExpiredPendingTaskbarUpdates();
+
+    for (auto& entry : g_pendingTaskbarUpdates) {
+        if (entry.xamlRoot.get() == xamlRoot) {
+            entry.applyStyle |= applyStyle;
+            entry.applyAppearance |= applyAppearance;
             return;
         }
     }
 
     auto xamlRootWeak = winrt::make_weak(xamlRoot);
-    g_applyAppearanceQueued.push_back(xamlRootWeak);
+    g_pendingTaskbarUpdates.push_back({
+        .xamlRoot = xamlRootWeak,
+        .applyStyle = applyStyle,
+        .applyAppearance = applyAppearance,
+    });
 
     try {
         auto asyncOperation = element.Dispatcher().TryRunAsync(
             winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
-            [xamlRootWeak, guard = QueuedApplyGuard{}]() {
+            [xamlRootWeak, guard = QueuedTaskbarUpdateGuard{}]() {
                 auto xamlRoot = xamlRootWeak.get();
                 if (!xamlRoot) {
-                    RemoveExpiredQueuedAppearances();
+                    RemoveExpiredPendingTaskbarUpdates();
                     return;
                 }
 
-                RemoveQueuedAppearance(xamlRoot);
+                bool doStyle = false;
+                bool doAppearance = false;
+                for (auto it = g_pendingTaskbarUpdates.begin();
+                     it != g_pendingTaskbarUpdates.end();) {
+                    auto queued = it->xamlRoot.get();
+                    if (!queued) {
+                        it = g_pendingTaskbarUpdates.erase(it);
+                    } else if (queued == xamlRoot) {
+                        doStyle |= it->applyStyle;
+                        doAppearance |= it->applyAppearance;
+                        it = g_pendingTaskbarUpdates.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
 
-                try {
-                    ApplyAppearance(xamlRoot);
-                } catch (...) {
-                    HRESULT hr = winrt::to_hresult();
-                    Wh_Log(L"ApplyAppearance error %08X", hr);
+                if (doStyle) {
+                    try {
+                        ApplyStyleIfNeeded(xamlRoot);
+                    } catch (...) {
+                        HRESULT hr = winrt::to_hresult();
+                        Wh_Log(L"ApplyStyleIfNeeded error %08X", hr);
+                    }
+                }
+
+                if (doAppearance) {
+                    try {
+                        ApplyAppearance(xamlRoot);
+                    } catch (...) {
+                        HRESULT hr = winrt::to_hresult();
+                        Wh_Log(L"ApplyAppearance error %08X", hr);
+                    }
                 }
             });
 
@@ -1324,16 +1489,21 @@ void QueueApplyAppearance(FrameworkElement element) {
                 winrt::Windows::Foundation::AsyncStatus::Completed &&
             !asyncOperation.GetResults()) {
             if (auto queued = xamlRootWeak.get()) {
-                RemoveQueuedAppearance(queued);
+                RemovePendingTaskbarUpdate(queued);
             } else {
-                RemoveExpiredQueuedAppearances();
+                RemoveExpiredPendingTaskbarUpdates();
             }
         }
     } catch (...) {
-        RemoveQueuedAppearance(xamlRoot);
+        RemovePendingTaskbarUpdate(xamlRoot);
         HRESULT hr = winrt::to_hresult();
-        Wh_Log(L"QueueApplyAppearance error %08X", hr);
+        Wh_Log(L"QueueTaskbarUpdate error %08X", hr);
     }
+}
+
+void QueueApplyAppearance(FrameworkElement const& element) {
+    QueueTaskbarUpdate(element, /*applyStyle=*/false,
+                       /*applyAppearance=*/true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,6 +1545,10 @@ struct IconAnimState {
 
 struct TaskbarIconInfo {
     winrt::weak_ref<FrameworkElement> element;
+    winrt::weak_ref<Media::ScaleTransform> waveScale;
+    winrt::weak_ref<Media::TranslateTransform> waveTranslate;
+    winrt::weak_ref<Media::ScaleTransform> bounceScale;
+    winrt::weak_ref<Media::TranslateTransform> bounceTranslate;
     double originalCenterX = 0.0;
     double elementWidth = 0.0;
     IconAnimState state;
@@ -1391,6 +1565,8 @@ struct DockAnimationContext {
     winrt::weak_ref<FrameworkElement> taskbarFrame;
     winrt::weak_ref<FrameworkElement> iconHost;
     std::vector<TaskbarIconInfo> icons;
+    std::vector<double> scratchScales;
+    std::vector<double> scratchExtraWidths;
 
     HostSignature lastSig;
     std::chrono::steady_clock::time_point lastDirtyCheck{};
@@ -1402,7 +1578,7 @@ struct DockAnimationContext {
 };
 
 // Released on the UI thread by CleanupOnUIThread().
-[[clang::no_destroy]] std::map<void*, DockAnimationContext> g_contexts;
+[[clang::no_destroy]] std::unordered_map<void*, DockAnimationContext> g_contexts;
 
 void OnCompositionTargetRendering(
     winrt::Windows::Foundation::IInspectable const&,
@@ -1530,13 +1706,13 @@ double CalculateScale(double distance, double radius, double maxScale) {
     double factor = 0.0;
 
     switch (g_settings.dockAnimationType) {
-        case 1:  // Linear
+        case DockAnimationType::linear:
             factor = 1.0 - t;
             break;
-        case 2:  // Exponential
+        case DockAnimationType::exponential:
             factor = pow(1.0 - t, 3);
             break;
-        case 0:  // Cosine
+        case DockAnimationType::cosine:
         default:
             factor = (cos(t * 3.14159) + 1.0) / 2.0;
             break;
@@ -1553,39 +1729,53 @@ void ApplyAnimation(double mouseX,
                     DockAnimationContext& ctx,
                     double intensity,
                     double dtSec) {
-    const double spacingFactor = g_settings.dockSpacingFactor;
-    std::vector<double> scales(ctx.icons.size());
-    std::vector<double> extraWidths(ctx.icons.size());
-    double totalExpansion = 0.0;
-    size_t closestIconIndex = (size_t)-1;
-    double minDistance = g_settings.dockEffectRadius + 1.0;
+    const size_t iconCount = ctx.icons.size();
+    if (iconCount == 0) {
+        return;
+    }
 
     auto taskbarFrame = ctx.taskbarFrame.get();
     if (!taskbarFrame) {
         return;
     }
 
-    for (size_t i = 0; i < ctx.icons.size(); i++) {
-        auto element = ctx.icons[i].element.get();
+    const double spacingFactor = g_settings.dockSpacingFactor;
+    const double effectRadius = (double)g_settings.dockEffectRadius;
+    const double maxScale = g_settings.dockMaxScale;
+    const bool labelsMode = g_settings.dockTaskbarLabelsMode;
+
+    ctx.scratchScales.resize(iconCount);
+    ctx.scratchExtraWidths.resize(iconCount);
+    double* scales = ctx.scratchScales.data();
+    double* extraWidths = ctx.scratchExtraWidths.data();
+
+    double totalExpansion = 0.0;
+    size_t closestIconIndex = (size_t)-1;
+    double minDistance = effectRadius + 1.0;
+
+    for (size_t i = 0; i < iconCount; i++) {
+        auto& info = ctx.icons[i];
+        auto element = info.element.get();
         if (!element) {
+            scales[i] = 1.0;
+            extraWidths[i] = 0.0;
             continue;
         }
 
         double distance = 0.0;
-        if (g_settings.dockTaskbarLabelsMode) {
-            double iconStart = ctx.icons[i].originalCenterX;
-            double iconEnd = iconStart + ctx.icons[i].elementWidth;
+        if (labelsMode) {
+            double iconStart = info.originalCenterX;
+            double iconEnd = iconStart + info.elementWidth;
             if (mouseX < iconStart) {
                 distance = iconStart - mouseX;
             } else if (mouseX > iconEnd) {
                 distance = mouseX - iconEnd;
             }
         } else {
-            distance = std::abs(mouseX - ctx.icons[i].originalCenterX);
+            distance = std::abs(mouseX - info.originalCenterX);
         }
 
-        scales[i] = CalculateScale(distance, (double)g_settings.dockEffectRadius,
-                                   g_settings.dockMaxScale);
+        scales[i] = CalculateScale(distance, effectRadius, maxScale);
         double size =
             ctx.isVertical ? element.ActualHeight() : element.ActualWidth();
         extraWidths[i] = (scales[i] - 1.0) * size * spacingFactor;
@@ -1602,7 +1792,7 @@ void ApplyAnimation(double mouseX,
     double currentBounceIntensity = g_bounceIntensity.load();
 
     if (currentBounceIntensity > 0.0 && closestIconIndex != (size_t)-1 &&
-        minDistance < (g_settings.dockEffectRadius / 2.0)) {
+        minDistance < (effectRadius / 2.0)) {
         auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() -
                              g_bounceStartTime)
@@ -1632,32 +1822,45 @@ void ApplyAnimation(double mouseX,
     alpha = std::clamp(alpha, 0.0, 1.0);
 
     double cumulativeShift = 0.0;
+    const double centerOffset = totalExpansion / 2.0;
 
-    for (size_t i = 0; i < ctx.icons.size(); i++) {
-        auto element = ctx.icons[i].element.get();
-        if (!element) {
-            continue;
-        }
+    for (size_t i = 0; i < iconCount; i++) {
+        auto& info = ctx.icons[i];
 
-        auto tg = element.RenderTransform().try_as<Media::TransformGroup>();
-        if (!tg || tg.Children().Size() < 4) {
-            continue;
-        }
-
-        auto waveScale = tg.Children().GetAt(0).try_as<Media::ScaleTransform>();
-        auto waveTranslate =
-            tg.Children().GetAt(1).try_as<Media::TranslateTransform>();
-        auto bounceScale =
-            tg.Children().GetAt(2).try_as<Media::ScaleTransform>();
-        auto bounceTranslate =
-            tg.Children().GetAt(3).try_as<Media::TranslateTransform>();
+        auto waveScale = info.waveScale.get();
+        auto waveTranslate = info.waveTranslate.get();
+        auto bounceScale = info.bounceScale.get();
+        auto bounceTranslate = info.bounceTranslate.get();
 
         if (!waveScale || !waveTranslate || !bounceScale || !bounceTranslate) {
-            continue;
+            auto element = info.element.get();
+            if (!element) {
+                cumulativeShift += extraWidths[i];
+                continue;
+            }
+            auto tg = element.RenderTransform().try_as<Media::TransformGroup>();
+            if (!tg || tg.Children().Size() < 4) {
+                cumulativeShift += extraWidths[i];
+                continue;
+            }
+            waveScale = tg.Children().GetAt(0).try_as<Media::ScaleTransform>();
+            waveTranslate =
+                tg.Children().GetAt(1).try_as<Media::TranslateTransform>();
+            bounceScale = tg.Children().GetAt(2).try_as<Media::ScaleTransform>();
+            bounceTranslate =
+                tg.Children().GetAt(3).try_as<Media::TranslateTransform>();
+            if (!waveScale || !waveTranslate || !bounceScale ||
+                !bounceTranslate) {
+                cumulativeShift += extraWidths[i];
+                continue;
+            }
+            info.waveScale = waveScale;
+            info.waveTranslate = waveTranslate;
+            info.bounceScale = bounceScale;
+            info.bounceTranslate = bounceTranslate;
         }
 
         double selfShift = extraWidths[i] / 2.0;
-        double centerOffset = totalExpansion / 2.0;
         double finalShift = cumulativeShift + selfShift - centerOffset;
         cumulativeShift += extraWidths[i];
 
@@ -1665,23 +1868,23 @@ void ApplyAnimation(double mouseX,
         double targetTranslate = finalShift * intensity;
 
         if (g_settings.dockLerpSpeed > 0.0) {
-            ctx.icons[i].state.waveScale +=
-                (targetScale - ctx.icons[i].state.waveScale) * alpha;
-            ctx.icons[i].state.waveTranslateX +=
-                (targetTranslate - ctx.icons[i].state.waveTranslateX) * alpha;
+            info.state.waveScale +=
+                (targetScale - info.state.waveScale) * alpha;
+            info.state.waveTranslateX +=
+                (targetTranslate - info.state.waveTranslateX) * alpha;
         } else {
-            ctx.icons[i].state.waveScale = targetScale;
-            ctx.icons[i].state.waveTranslateX = targetTranslate;
+            info.state.waveScale = targetScale;
+            info.state.waveTranslateX = targetTranslate;
         }
 
-        waveScale.ScaleX(ctx.icons[i].state.waveScale);
-        waveScale.ScaleY(ctx.icons[i].state.waveScale);
+        waveScale.ScaleX(info.state.waveScale);
+        waveScale.ScaleY(info.state.waveScale);
 
         if (ctx.isVertical) {
             waveTranslate.X(0.0);
-            waveTranslate.Y(ctx.icons[i].state.waveTranslateX);
+            waveTranslate.Y(info.state.waveTranslateX);
         } else {
-            waveTranslate.X(ctx.icons[i].state.waveTranslateX);
+            waveTranslate.X(info.state.waveTranslateX);
             waveTranslate.Y(0.0);
         }
 
@@ -1711,23 +1914,10 @@ void ApplyAnimation(double mouseX,
     }
 }
 
-void ResetElementTransforms(FrameworkElement const& element) {
-    if (!element) {
-        return;
-    }
-
-    auto tg = element.RenderTransform().try_as<Media::TransformGroup>();
-    if (!tg || tg.Children().Size() < 4) {
-        return;
-    }
-
-    auto waveScale = tg.Children().GetAt(0).try_as<Media::ScaleTransform>();
-    auto waveTranslate =
-        tg.Children().GetAt(1).try_as<Media::TranslateTransform>();
-    auto bounceScale = tg.Children().GetAt(2).try_as<Media::ScaleTransform>();
-    auto bounceTranslate =
-        tg.Children().GetAt(3).try_as<Media::TranslateTransform>();
-
+void ResetCachedTransforms(Media::ScaleTransform const& waveScale,
+                           Media::TranslateTransform const& waveTranslate,
+                           Media::ScaleTransform const& bounceScale,
+                           Media::TranslateTransform const& bounceTranslate) {
     if (waveScale) {
         waveScale.ScaleX(1.0);
         waveScale.ScaleY(1.0);
@@ -1746,6 +1936,23 @@ void ResetElementTransforms(FrameworkElement const& element) {
     }
 }
 
+void ResetElementTransforms(FrameworkElement const& element) {
+    if (!element) {
+        return;
+    }
+
+    auto tg = element.RenderTransform().try_as<Media::TransformGroup>();
+    if (!tg || tg.Children().Size() < 4) {
+        return;
+    }
+
+    ResetCachedTransforms(
+        tg.Children().GetAt(0).try_as<Media::ScaleTransform>(),
+        tg.Children().GetAt(1).try_as<Media::TranslateTransform>(),
+        tg.Children().GetAt(2).try_as<Media::ScaleTransform>(),
+        tg.Children().GetAt(3).try_as<Media::TranslateTransform>());
+}
+
 void ResetAllIconScales(std::vector<TaskbarIconInfo>& icons) {
     if (icons.empty()) {
         return;
@@ -1753,7 +1960,14 @@ void ResetAllIconScales(std::vector<TaskbarIconInfo>& icons) {
 
     try {
         for (auto& iconInfo : icons) {
-            if (auto element = iconInfo.element.get()) {
+            auto waveScale = iconInfo.waveScale.get();
+            auto waveTranslate = iconInfo.waveTranslate.get();
+            auto bounceScale = iconInfo.bounceScale.get();
+            auto bounceTranslate = iconInfo.bounceTranslate.get();
+            if (waveScale || waveTranslate || bounceScale || bounceTranslate) {
+                ResetCachedTransforms(waveScale, waveTranslate, bounceScale,
+                                      bounceTranslate);
+            } else if (auto element = iconInfo.element.get()) {
                 ResetElementTransforms(element);
             }
         }
@@ -1842,27 +2056,23 @@ enum class ButtonKind {
     SystemOther,
 };
 
-std::wstring ToLowerW(std::wstring s) {
-    for (auto& ch : s) {
-        ch = (wchar_t)towlower(ch);
-    }
-    return s;
-}
-
 ButtonKind ClassifyButton(FrameworkElement const& e) {
     if (!e) {
         return ButtonKind::SystemOther;
     }
 
-    std::wstring cnL = ToLowerW(std::wstring(winrt::get_class_name(e)));
-    std::wstring feL = ToLowerW(std::wstring(e.Name()));
-    std::wstring aidL =
-        ToLowerW(std::wstring(AutomationProperties::GetAutomationId(e)));
+    auto cn = winrt::get_class_name(e);
+    auto fe = e.Name();
+    auto aid = AutomationProperties::GetAutomationId(e);
 
-    auto matches = [&](const wchar_t* s) {
-        return cnL.find(s) != std::wstring::npos ||
-               aidL.find(s) != std::wstring::npos ||
-               feL.find(s) != std::wstring::npos;
+    std::wstring_view cnSv(cn);
+    std::wstring_view feSv(fe);
+    std::wstring_view aidSv(aid);
+
+    auto matches = [&](std::wstring_view s) {
+        return ContainsCaseInsensitive(cnSv, s) ||
+               ContainsCaseInsensitive(aidSv, s) ||
+               ContainsCaseInsensitive(feSv, s);
     };
 
     if (matches(L"startbutton")) {
@@ -1885,9 +2095,8 @@ ButtonKind ClassifyButton(FrameworkElement const& e) {
         return ButtonKind::App;
     }
 
-    if (cnL == L"taskbar.tasklistbutton" ||
-        (cnL.size() >= 13 &&
-         cnL.rfind(L".tasklistbutton") == cnL.size() - 13)) {
+    if (EqualsCaseInsensitive(cnSv, L"taskbar.tasklistbutton") ||
+        EndsWithCaseInsensitive(cnSv, L".tasklistbutton")) {
         return ButtonKind::App;
     }
 
@@ -1895,16 +2104,16 @@ ButtonKind ClassifyButton(FrameworkElement const& e) {
 }
 
 bool ShouldAnimateElement(FrameworkElement const& e) {
-    const int mode = g_settings.dockExcludeSystemButtonsMode;
-    if (mode == 0) {
+    const auto mode = g_settings.dockExcludeSystemButtonsMode;
+    if (mode == DockExcludeSystemButtonsMode::all) {
         return true;
     }
 
     ButtonKind k = ClassifyButton(e);
-    if (mode == 2) {
+    if (mode == DockExcludeSystemButtonsMode::appsOnly) {
         return k == ButtonKind::App;
     }
-    if (mode == 1) {
+    if (mode == DockExcludeSystemButtonsMode::excludeStart) {
         return k != ButtonKind::Start;
     }
 
@@ -2007,6 +2216,104 @@ bool RebaseIconGeometryFast(DockAnimationContext& ctx) {
     return changed;
 }
 
+bool IsTaskListButtonExact(FrameworkElement const& e) {
+    return e && winrt::get_class_name(e) == L"Taskbar.TaskListButton";
+}
+
+bool IsTaskListButtonPanel(FrameworkElement const& e) {
+    return e && winrt::get_class_name(e) == L"Taskbar.TaskListButtonPanel";
+}
+
+FrameworkElement FindFirstTaskListButton(FrameworkElement const& root) {
+    if (!root) {
+        return nullptr;
+    }
+    if (IsTaskListButtonExact(root)) {
+        return root;
+    }
+
+    int c = Media::VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < c; i++) {
+        auto ch =
+            Media::VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
+        if (!ch) {
+            continue;
+        }
+        if (auto deep = FindFirstTaskListButton(ch)) {
+            return deep;
+        }
+    }
+    return nullptr;
+}
+
+FrameworkElement FindClassifierNode(FrameworkElement const& root) {
+    if (!root) {
+        return nullptr;
+    }
+
+    auto aid = AutomationProperties::GetAutomationId(root);
+    auto nm = root.Name();
+    if (!aid.empty() || !nm.empty()) {
+        return root;
+    }
+
+    int c = Media::VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < c; i++) {
+        auto ch =
+            Media::VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
+        if (!ch) {
+            continue;
+        }
+        if (auto hit = FindClassifierNode(ch)) {
+            return hit;
+        }
+    }
+    return nullptr;
+}
+
+bool SubtreeHasIconLike(FrameworkElement const& root, int depth) {
+    if (!root || depth <= 0 || root.Visibility() == Visibility::Collapsed) {
+        return false;
+    }
+    if (IsTaskListButtonExact(root) || IsTaskListButtonPanel(root)) {
+        return true;
+    }
+
+    int c = Media::VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < c; i++) {
+        auto ch =
+            Media::VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
+        if (!ch) {
+            continue;
+        }
+        if (SubtreeHasIconLike(ch, depth - 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsFallbackCandidate(FrameworkElement const& e) {
+    if (!e || e.Visibility() == Visibility::Collapsed) {
+        return false;
+    }
+
+    if (IsTaskListButtonExact(e) || IsTaskListButtonPanel(e)) {
+        return true;
+    }
+
+    auto cn = winrt::get_class_name(e);
+    if (std::wstring_view(cn).find(L"Taskbar.") != std::wstring_view::npos) {
+        auto aid = AutomationProperties::GetAutomationId(e);
+        auto nm = e.Name();
+        if (!aid.empty() || !nm.empty()) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void RefreshIconPositions(DockAnimationContext& ctx) {
     std::unordered_map<void*, IconAnimState> prevStates;
     std::unordered_set<void*> prevElements;
@@ -2026,88 +2333,6 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
         return;
     }
 
-    auto IsTaskListButtonExact = [&](FrameworkElement const& e) -> bool {
-        return e && winrt::get_class_name(e) == L"Taskbar.TaskListButton";
-    };
-
-    auto IsTaskListButtonPanel = [&](FrameworkElement const& e) -> bool {
-        return e && winrt::get_class_name(e) == L"Taskbar.TaskListButtonPanel";
-    };
-
-    std::function<FrameworkElement(FrameworkElement)> FindFirstTaskListButton =
-        [&](FrameworkElement root) -> FrameworkElement {
-        if (!root) {
-            return nullptr;
-        }
-        if (IsTaskListButtonExact(root)) {
-            return root;
-        }
-
-        int c = Media::VisualTreeHelper::GetChildrenCount(root);
-        for (int i = 0; i < c; i++) {
-            auto ch = Media::VisualTreeHelper::GetChild(root, i)
-                          .try_as<FrameworkElement>();
-            if (!ch) {
-                continue;
-            }
-            if (IsTaskListButtonExact(ch)) {
-                return ch;
-            }
-            if (auto deep = FindFirstTaskListButton(ch)) {
-                return deep;
-            }
-        }
-        return nullptr;
-    };
-
-    std::function<FrameworkElement(FrameworkElement)> FindClassifierNode =
-        [&](FrameworkElement root) -> FrameworkElement {
-        if (!root) {
-            return nullptr;
-        }
-
-        auto aid = AutomationProperties::GetAutomationId(root);
-        auto nm = root.Name();
-        if (!aid.empty() || !nm.empty()) {
-            return root;
-        }
-
-        int c = Media::VisualTreeHelper::GetChildrenCount(root);
-        for (int i = 0; i < c; i++) {
-            auto ch = Media::VisualTreeHelper::GetChild(root, i)
-                          .try_as<FrameworkElement>();
-            if (!ch) {
-                continue;
-            }
-            if (auto hit = FindClassifierNode(ch)) {
-                return hit;
-            }
-        }
-        return nullptr;
-    };
-
-    auto IsFallbackCandidate = [&](FrameworkElement const& e) -> bool {
-        if (!e || e.Visibility() == Visibility::Collapsed) {
-            return false;
-        }
-
-        if (IsTaskListButtonExact(e) || IsTaskListButtonPanel(e)) {
-            return true;
-        }
-
-        auto cn = winrt::get_class_name(e);
-        if (std::wstring_view(cn).find(L"Taskbar.") !=
-            std::wstring_view::npos) {
-            auto aid = AutomationProperties::GetAutomationId(e);
-            auto nm = e.Name();
-            if (!aid.empty() || !nm.empty()) {
-                return true;
-            }
-        }
-
-        return false;
-    };
-
     auto SetupAndAddElement = [&](FrameworkElement const& element) {
         try {
             if (!element || element.Visibility() == Visibility::Collapsed) {
@@ -2120,15 +2345,33 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
                 return;
             }
 
+            Media::ScaleTransform waveScale = nullptr;
+            Media::TranslateTransform waveTranslate = nullptr;
+            Media::ScaleTransform bounceScale = nullptr;
+            Media::TranslateTransform bounceTranslate = nullptr;
+
             auto tg =
                 element.RenderTransform().try_as<Media::TransformGroup>();
             if (!tg || tg.Children().Size() < 4) {
                 tg = Media::TransformGroup();
-                tg.Children().Append(Media::ScaleTransform());      // 0 wave
-                tg.Children().Append(Media::TranslateTransform());  // 1 wave
-                tg.Children().Append(Media::ScaleTransform());      // 2 bounce
-                tg.Children().Append(Media::TranslateTransform());  // 3 bounce
+                waveScale = Media::ScaleTransform();
+                waveTranslate = Media::TranslateTransform();
+                bounceScale = Media::ScaleTransform();
+                bounceTranslate = Media::TranslateTransform();
+                tg.Children().Append(waveScale);        // 0 wave
+                tg.Children().Append(waveTranslate);    // 1 wave
+                tg.Children().Append(bounceScale);      // 2 bounce
+                tg.Children().Append(bounceTranslate);  // 3 bounce
                 element.RenderTransform(tg);
+            } else {
+                waveScale =
+                    tg.Children().GetAt(0).try_as<Media::ScaleTransform>();
+                waveTranslate =
+                    tg.Children().GetAt(1).try_as<Media::TranslateTransform>();
+                bounceScale =
+                    tg.Children().GetAt(2).try_as<Media::ScaleTransform>();
+                bounceTranslate =
+                    tg.Children().GetAt(3).try_as<Media::TranslateTransform>();
             }
 
             float xOrigin = 0.5f;
@@ -2147,6 +2390,10 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
 
             TaskbarIconInfo info;
             info.element = element;
+            info.waveScale = waveScale;
+            info.waveTranslate = waveTranslate;
+            info.bounceScale = bounceScale;
+            info.bounceTranslate = bounceTranslate;
             info.elementWidth = elementSize;
 
             if (g_settings.dockTaskbarLabelsMode) {
@@ -2180,10 +2427,6 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
             if (it != prevStates.end()) {
                 info.state = it->second;
 
-                auto waveScale =
-                    tg.Children().GetAt(0).try_as<Media::ScaleTransform>();
-                auto waveTranslate =
-                    tg.Children().GetAt(1).try_as<Media::TranslateTransform>();
                 if (waveScale) {
                     waveScale.ScaleX(info.state.waveScale);
                     waveScale.ScaleY(info.state.waveScale);
@@ -2197,7 +2440,7 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
                 }
             }
 
-            newIcons.push_back(info);
+            newIcons.push_back(std::move(info));
         } catch (winrt::hresult_error const& e) {
             Wh_Log(L"DockAnimation: HRESULT error in SetupAndAddElement: %s",
                    e.message().c_str());
@@ -2230,30 +2473,6 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
                 }
             }
         }
-
-        std::function<bool(FrameworkElement, int)> SubtreeHasIconLike =
-            [&](FrameworkElement root, int depth) -> bool {
-            if (!root || depth <= 0 ||
-                root.Visibility() == Visibility::Collapsed) {
-                return false;
-            }
-            if (IsTaskListButtonExact(root) || IsTaskListButtonPanel(root)) {
-                return true;
-            }
-
-            int c = Media::VisualTreeHelper::GetChildrenCount(root);
-            for (int i = 0; i < c; i++) {
-                auto ch = Media::VisualTreeHelper::GetChild(root, i)
-                              .try_as<FrameworkElement>();
-                if (!ch) {
-                    continue;
-                }
-                if (SubtreeHasIconLike(ch, depth - 1)) {
-                    return true;
-                }
-            }
-            return false;
-        };
 
         FrameworkElement best = nullptr;
         int bestHits = 0;
@@ -2319,9 +2538,11 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
                 FrameworkElement classifier = FindClassifierNode(child);
                 FrameworkElement base = classifier ? classifier : child;
 
-                bool animate = visible &&
-                               (g_settings.dockExcludeSystemButtonsMode == 0 ||
-                                ShouldAnimateElement(base));
+                bool animate =
+                    visible &&
+                    (g_settings.dockExcludeSystemButtonsMode ==
+                         DockExcludeSystemButtonsMode::all ||
+                     ShouldAnimateElement(base));
 
                 if (!animate) {
                     void* kT = winrt::get_abi(target);
@@ -2340,50 +2561,47 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
 
             ctx.lastSig = ComputeHostSignature(host, ctx.isVertical);
         } else {
-            std::function<void(FrameworkElement)> recurse =
-                [&](FrameworkElement element) {
-                    if (!element ||
-                        element.Visibility() == Visibility::Collapsed) {
-                        return;
+            auto collectFallback = [&](auto& self,
+                                       FrameworkElement const& element) -> void {
+                if (!element || element.Visibility() == Visibility::Collapsed) {
+                    return;
+                }
+
+                if (IsFallbackCandidate(element)) {
+                    FrameworkElement classifier = FindClassifierNode(element);
+                    FrameworkElement base = classifier ? classifier : element;
+
+                    bool animate =
+                        g_settings.dockExcludeSystemButtonsMode ==
+                            DockExcludeSystemButtonsMode::all ||
+                        ShouldAnimateElement(base);
+
+                    FrameworkElement target = FindFirstTaskListButton(element);
+                    if (!target) {
+                        target = element;
                     }
 
-                    if (IsFallbackCandidate(element)) {
-                        FrameworkElement classifier =
-                            FindClassifierNode(element);
-                        FrameworkElement base =
-                            classifier ? classifier : element;
-
-                        bool animate =
-                            g_settings.dockExcludeSystemButtonsMode == 0 ||
-                            ShouldAnimateElement(base);
-
-                        FrameworkElement target =
-                            FindFirstTaskListButton(element);
-                        if (!target) {
-                            target = element;
+                    if (!animate) {
+                        void* k = winrt::get_abi(target);
+                        if (prevElements.contains(k)) {
+                            ResetElementTransforms(target);
                         }
-
-                        if (!animate) {
-                            void* k = winrt::get_abi(target);
-                            if (prevElements.contains(k)) {
-                                ResetElementTransforms(target);
-                            }
-                        } else {
-                            SetupAndAddElement(target);
-                        }
+                    } else {
+                        SetupAndAddElement(target);
                     }
+                }
 
-                    int c = Media::VisualTreeHelper::GetChildrenCount(element);
-                    for (int i = 0; i < c; i++) {
-                        auto ch = Media::VisualTreeHelper::GetChild(element, i)
-                                      .try_as<FrameworkElement>();
-                        if (ch) {
-                            recurse(ch);
-                        }
+                int c = Media::VisualTreeHelper::GetChildrenCount(element);
+                for (int i = 0; i < c; i++) {
+                    auto ch = Media::VisualTreeHelper::GetChild(element, i)
+                                  .try_as<FrameworkElement>();
+                    if (ch) {
+                        self(self, ch);
                     }
-                };
+                }
+            };
 
-            recurse(taskbarFrame);
+            collectFallback(collectFallback, taskbarFrame);
         }
 
         std::sort(newIcons.begin(), newIcons.end(),
@@ -2398,40 +2616,55 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
     }
 }
 
-void InitializeAnimationHooks(void* pThis,
-                              FrameworkElement const& taskbarFrame) {
+DockAnimationContext* InitializeAnimationHooks(
+    void* pThis,
+    FrameworkElement const& taskbarFrame) {
     try {
         DockAnimationContext ctx;
         ctx.taskbarFrame = taskbarFrame;
         ctx.isInitialized = false;
         ctx.hWnd = GetCurrentThreadTrayWindow();
         UpdateTaskbarEdge(ctx);
-        g_contexts[pThis] = std::move(ctx);
+        auto [it, inserted] = g_contexts.emplace(pThis, std::move(ctx));
+        if (!inserted) {
+            it->second.taskbarFrame = taskbarFrame;
+        }
         Wh_Log(L"DockAnimation: Monitor %p registered. Edge: %d, HWND: %p",
-               pThis, (int)ctx.edge, ctx.hWnd);
+               pThis, (int)it->second.edge, it->second.hWnd);
+        return &it->second;
     } catch (winrt::hresult_error const& e) {
         Wh_Log(L"DockAnimation: Failed to initialize context for %p: %s", pThis,
                e.message().c_str());
+        return nullptr;
     }
 }
 
 void OnTaskbarPointerMoved(void* pThisKey,
+                           FrameworkElement const& taskbarFrame,
                            Input::PointerRoutedEventArgs const& args) {
     try {
-        auto it = g_contexts.find(pThisKey);
-        if (it == g_contexts.end()) {
+        DockAnimationContext* ctxPtr = nullptr;
+        if (auto it = g_contexts.find(pThisKey); it != g_contexts.end()) {
+            ctxPtr = &it->second;
+        } else {
+            ctxPtr = InitializeAnimationHooks(pThisKey, taskbarFrame);
+        }
+        if (!ctxPtr) {
             return;
         }
-        auto& ctx = it->second;
+        auto& ctx = *ctxPtr;
         auto frame = ctx.taskbarFrame.get();
         if (!frame) {
-            return;
+            ctx.taskbarFrame = taskbarFrame;
+            frame = taskbarFrame;
         }
 
         g_isMouseInside = true;
         g_activeContextKey = pThisKey;
 
-        UpdateTaskbarEdge(ctx);
+        if (!ctx.hWnd) {
+            UpdateTaskbarEdge(ctx);
+        }
 
         double mousePos = ctx.isVertical
                               ? args.GetCurrentPoint(frame).Position().Y
@@ -2664,16 +2897,10 @@ void OnSettingsChangedUI() {
 using TaskbarFrame_OnPointerMoved_t = int(WINAPI*)(void* pThis, void* pArgs);
 TaskbarFrame_OnPointerMoved_t TaskbarFrame_OnPointerMoved_Original;
 int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
-    g_hookCallCounter++;
-
-    auto original = [=]() {
-        int ret = TaskbarFrame_OnPointerMoved_Original(pThis, pArgs);
-        g_hookCallCounter--;
-        return ret;
-    };
+    HookCallCounterGuard hookCounterGuard;
 
     if (g_unloading || !g_settings.dockAnimationEnabled) {
-        return original();
+        return TaskbarFrame_OnPointerMoved_Original(pThis, pArgs);
     }
 
     FrameworkElement element = nullptr;
@@ -2681,7 +2908,7 @@ int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
         ->QueryInterface(winrt::guid_of<FrameworkElement>(),
                          winrt::put_abi(element));
     if (!element || winrt::get_class_name(element) != L"Taskbar.TaskbarFrame") {
-        return original();
+        return TaskbarFrame_OnPointerMoved_Original(pThis, pArgs);
     }
 
     Input::PointerRoutedEventArgs args = nullptr;
@@ -2689,31 +2916,20 @@ int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
         ->QueryInterface(winrt::guid_of<Input::PointerRoutedEventArgs>(),
                          winrt::put_abi(args));
     if (!args) {
-        return original();
+        return TaskbarFrame_OnPointerMoved_Original(pThis, pArgs);
     }
 
-    if (DockAnimation::g_contexts.find(pThis) ==
-        DockAnimation::g_contexts.end()) {
-        DockAnimation::InitializeAnimationHooks(pThis, element);
-    }
-
-    DockAnimation::OnTaskbarPointerMoved(pThis, args);
-    return original();
+    DockAnimation::OnTaskbarPointerMoved(pThis, element, args);
+    return TaskbarFrame_OnPointerMoved_Original(pThis, pArgs);
 }
 
 using TaskbarFrame_OnPointerExited_t = int(WINAPI*)(void* pThis, void* pArgs);
 TaskbarFrame_OnPointerExited_t TaskbarFrame_OnPointerExited_Original;
 int WINAPI TaskbarFrame_OnPointerExited_Hook(void* pThis, void* pArgs) {
-    g_hookCallCounter++;
-
-    auto original = [=]() {
-        int ret = TaskbarFrame_OnPointerExited_Original(pThis, pArgs);
-        g_hookCallCounter--;
-        return ret;
-    };
+    HookCallCounterGuard hookCounterGuard;
 
     if (g_unloading || !g_settings.dockAnimationEnabled) {
-        return original();
+        return TaskbarFrame_OnPointerExited_Original(pThis, pArgs);
     }
 
     FrameworkElement element = nullptr;
@@ -2721,11 +2937,11 @@ int WINAPI TaskbarFrame_OnPointerExited_Hook(void* pThis, void* pArgs) {
         ->QueryInterface(winrt::guid_of<FrameworkElement>(),
                          winrt::put_abi(element));
     if (!element || winrt::get_class_name(element) != L"Taskbar.TaskbarFrame") {
-        return original();
+        return TaskbarFrame_OnPointerExited_Original(pThis, pArgs);
     }
 
     DockAnimation::OnTaskbarPointerExited(pThis);
-    return original();
+    return TaskbarFrame_OnPointerExited_Original(pThis, pArgs);
 }
 
 using CWindowTaskItem_GetWindow_t = HWND(WINAPI*)(void* pThis);
@@ -3012,7 +3228,11 @@ void WINAPI CTaskListWnd__HandleClick_Hook(void* pThis,
                                            int clickAction,
                                            int param4,
                                            int param5) {
-    Wh_Log(L"> %d", clickAction);
+    if (!g_closeSymbolsOk || !g_settings.middleClickToClose) {
+        CTaskListWnd__HandleClick_Original(pThis, taskBtnGroup, taskItemIndex,
+                                           clickAction, param4, param5);
+        return;
+    }
 
     g_pTaskListLongPtrHandlingClick = pThis;
     g_pCTaskListWndTaskBtnGroup = taskBtnGroup;
@@ -3032,8 +3252,6 @@ long WINAPI CTaskBand_Launch_Hook(void* pThis,
                                   void* taskGroup,
                                   void* param2,
                                   int param3) {
-    Wh_Log(L">");
-
     auto original = [=]() {
         return CTaskBand_Launch_Original(pThis, taskGroup, param2, param3);
     };
@@ -3143,12 +3361,19 @@ long WINAPI CTaskBand_Launch_Hook(void* pThis,
 void WINAPI CTaskListWnd__SetActiveItem_Hook(void* pThis,
                                              void* taskBtnGroup,
                                              int buttonIndex) {
-    Wh_Log(L">");
-
-    g_lastTaskListActiveItem[pThis] = {
-        .taskBtnGroup = taskBtnGroup,
-        .buttonIndex = buttonIndex,
-    };
+    if (g_closeSymbolsOk && g_settings.middleClickToClose &&
+        g_settings.multipleItemsBehavior ==
+            MULTIPLE_ITEMS_BEHAVIOR_CLOSE_FOREGROUND) {
+        if (g_lastTaskListActiveItem.size() > 32) {
+            g_lastTaskListActiveItem.clear();
+        }
+        g_lastTaskListActiveItem[pThis] = {
+            .taskBtnGroup = taskBtnGroup,
+            .buttonIndex = buttonIndex,
+        };
+    } else if (!g_lastTaskListActiveItem.empty()) {
+        g_lastTaskListActiveItem.clear();
+    }
 
     CTaskListWnd__SetActiveItem_Original(pThis, taskBtnGroup, buttonIndex);
 }
@@ -3162,6 +3387,11 @@ struct VolumeTooltipState {
     double cursorX = 0.0;
     double cursorY = 0.0;
     UINT_PTR hideTimer = 0;
+    std::optional<winrt::Windows::UI::ViewManagement::UISettings> uiSettings;
+    Media::SolidColorBrush bgBrush = nullptr;
+    Media::SolidColorBrush fgBrush = nullptr;
+    winrt::Windows::UI::Color lastBgColor{};
+    bool hasLastBgColor = false;
 };
 
 // Released on the UI thread by HideVolumeTooltip.
@@ -3471,15 +3701,31 @@ void ShowVolumeTooltip(FrameworkElement taskbarFrame,
     if (g_settings.tooltipColor) {
         bgColor = *g_settings.tooltipColor;
     } else {
-        winrt::Windows::UI::ViewManagement::UISettings uiSettings;
-        bgColor = uiSettings.GetColorValue(
+        if (!g_volumeTooltipState.uiSettings) {
+            g_volumeTooltipState.uiSettings.emplace();
+        }
+        bgColor = g_volumeTooltipState.uiSettings->GetColorValue(
             winrt::Windows::UI::ViewManagement::UIColorType::Accent);
     }
-    border.Background(Media::SolidColorBrush(bgColor));
+
+    if (!g_volumeTooltipState.bgBrush) {
+        g_volumeTooltipState.bgBrush = Media::SolidColorBrush(bgColor);
+        g_volumeTooltipState.lastBgColor = bgColor;
+        g_volumeTooltipState.hasLastBgColor = true;
+    } else if (!g_volumeTooltipState.hasLastBgColor ||
+               g_volumeTooltipState.lastBgColor != bgColor) {
+        g_volumeTooltipState.bgBrush.Color(bgColor);
+        g_volumeTooltipState.lastBgColor = bgColor;
+        g_volumeTooltipState.hasLastBgColor = true;
+    }
+    border.Background(g_volumeTooltipState.bgBrush);
 
     if (auto textBlock = border.Child().try_as<Controls::TextBlock>()) {
-        textBlock.Foreground(
-            Media::SolidColorBrush(winrt::Windows::UI::Colors::White()));
+        if (!g_volumeTooltipState.fgBrush) {
+            g_volumeTooltipState.fgBrush =
+                Media::SolidColorBrush(winrt::Windows::UI::Colors::White());
+        }
+        textBlock.Foreground(g_volumeTooltipState.fgBrush);
     }
 
     popup.XamlRoot(xamlRoot);
@@ -3509,12 +3755,20 @@ void HideVolumeTooltip() {
     }
 
     // Destroy popup to disassociate from XamlRoot. A new one will be
-    // created next time.
+    // created next time. Keep cached brushes and UISettings across hovers.
     g_volumeTooltipState.popup = nullptr;
     g_volumeTooltipState.taskbarFrame = nullptr;
     g_volumeTooltipState.vertical = false;
     g_volumeTooltipState.monitorRect = {};
     g_volumeTooltipState.cursorX = 0.0;
+}
+
+void UninitVolumeTooltip() {
+    HideVolumeTooltip();
+    g_volumeTooltipState.bgBrush = nullptr;
+    g_volumeTooltipState.fgBrush = nullptr;
+    g_volumeTooltipState.hasLastBgColor = false;
+    g_volumeTooltipState.uiSettings.reset();
 }
 
 void ShowVolumeResultTooltip(UIElement element,
@@ -3684,7 +3938,14 @@ struct {
     double accumulatedY;
 } g_touchpadState;
 
+constexpr UINT_PTR kTouchpadUnhoverTimerId = 1;
+constexpr UINT kTouchpadUnhoverDebounceMs = 200;
+
 const TouchpadDevice* GetTouchpadDevice(HANDLE hDevice) {
+    if (g_touchpadDevices.size() > 16) {
+        g_touchpadDevices.clear();
+    }
+
     auto [it, inserted] = g_touchpadDevices.try_emplace(hDevice);
     if (!inserted) {
         return it->second ? &*it->second : nullptr;
@@ -3796,7 +4057,7 @@ void OnTouchpadFrame(const TouchpadDevice& dev) {
     state.accumulatedY -= delta * deltaHeight;
 
     // GetKeyState doesn't reflect the keyboard on this thread.
-    if (g_settings.ctrlScrollVolumeChange &&
+    if (g_settings.ctrlScrollVolumeChange.load(std::memory_order_relaxed) &&
         GetAsyncKeyState(VK_CONTROL) >= 0) {
         return;
     }
@@ -3967,8 +4228,6 @@ void SetTouchpadHovered(HWND hWnd, bool hovered) {
             RegisterRawInputDevices(&rid, 1, sizeof(rid));
         }
 
-        // A device handle can be reused by another device.
-        g_touchpadDevices.clear();
         state.frameExpected = 0;
         state.tracking = false;
     }
@@ -3987,8 +4246,24 @@ LRESULT CALLBACK TouchpadWndProc(HWND hWnd,
             break;
 
         case kTouchpadMsgHover:
-            SetTouchpadHovered(hWnd, wParam);
+            if (wParam) {
+                KillTimer(hWnd, kTouchpadUnhoverTimerId);
+                SetTouchpadHovered(hWnd, true);
+            } else {
+                // Debounce unregistering raw input so moving between adjacent
+                // taskbar icons doesn't churn RegisterRawInputDevices.
+                SetTimer(hWnd, kTouchpadUnhoverTimerId,
+                         kTouchpadUnhoverDebounceMs, nullptr);
+            }
             return 0;
+
+        case WM_TIMER:
+            if (wParam == kTouchpadUnhoverTimerId) {
+                KillTimer(hWnd, kTouchpadUnhoverTimerId);
+                SetTouchpadHovered(hWnd, false);
+                return 0;
+            }
+            break;
 
         case kTouchpadMsgScroll:
             if (int delta = g_touchpadScrollDelta.exchange(0)) {
@@ -4130,7 +4405,9 @@ DWORD WINAPI TouchpadThread(LPVOID lpParameter) {
         DispatchMessage(&msg);
     }
 
+    KillTimer(hWnd, kTouchpadUnhoverTimerId);
     SetTouchpadHovered(hWnd, false);
+    g_touchpadDevices.clear();
     DestroyWindow(hWnd);
     return 0;
 }
@@ -4213,11 +4490,12 @@ int WINAPI TaskListButton_OnPointerWheelChanged_Hook(void* pThis, void* pArgs) {
     }
 
     // If Ctrl + Scroll is required, skip if Ctrl is not pressed.
-    if (g_settings.ctrlScrollVolumeChange && GetKeyState(VK_CONTROL) >= 0) {
+    if (g_settings.ctrlScrollVolumeChange.load(std::memory_order_relaxed) &&
+        GetKeyState(VK_CONTROL) >= 0) {
         return original();
     }
 
-    if (g_settings.touchpadScroll &&
+    if (g_settings.touchpadScroll.load(std::memory_order_relaxed) &&
         GetTickCount64() - g_touchpadTwoFingersTick <
             kTouchpadWheelSuppressMs) {
         return original();
@@ -4249,8 +4527,6 @@ int WINAPI TaskListButton_OnPointerWheelChanged_Hook(void* pThis, void* pArgs) {
 using TaskListButton_OnPointerExited_t = int(WINAPI*)(void* pThis, void* pArgs);
 TaskListButton_OnPointerExited_t TaskListButton_OnPointerExited_Original;
 int WINAPI TaskListButton_OnPointerExited_Hook(void* pThis, void* pArgs) {
-    Wh_Log(L">");
-
     auto original = [=]() {
         return TaskListButton_OnPointerExited_Original(pThis, pArgs);
     };
@@ -4343,8 +4619,6 @@ using TaskListButton_OnPointerPressed_t = int(WINAPI*)(void* pThis,
                                                        void* pArgs);
 TaskListButton_OnPointerPressed_t TaskListButton_OnPointerPressed_Original;
 int WINAPI TaskListButton_OnPointerPressed_Hook(void* pThis, void* pArgs) {
-    Wh_Log(L">");
-
     auto original = [=]() {
         return TaskListButton_OnPointerPressed_Original(pThis, pArgs);
     };
@@ -4603,6 +4877,19 @@ bool IsChildOfElementByClassName(FrameworkElement element, PCWSTR className) {
 // which loads the method from the vtable. Returns the thunk's vtable offset, or
 // 0 if the thunk isn't recognized.
 size_t GetVcallThunkVtableOffset(void* thunk) {
+    if (!thunk) {
+        return 0;
+    }
+
+    static std::mutex cacheMutex;
+    [[clang::no_destroy]] static std::unordered_map<void*, size_t> cache;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (auto it = cache.find(thunk); it != cache.end()) {
+            return it->second;
+        }
+    }
+
 #if defined(_M_X64)
     // mov rax, [rcx]
     // mov rax, [rax+0x90]
@@ -4617,6 +4904,7 @@ size_t GetVcallThunkVtableOffset(void* thunk) {
 #error "Unsupported architecture"
 #endif
 
+    size_t offset = 0;
     BYTE* p = (BYTE*)thunk;
     for (int i = 0; i < 2; i++) {
         WH_DISASM_RESULT result;
@@ -4629,11 +4917,17 @@ size_t GetVcallThunkVtableOffset(void* thunk) {
         std::string_view s = result.text;
         std::match_results<std::string_view::const_iterator> match;
         if (std::regex_match(s.begin(), s.end(), match, regex)) {
-            return std::stoull(match[1], nullptr, 16);
+            offset = std::stoull(match[1], nullptr, 16);
+            break;
         }
     }
 
-    return 0;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        cache.emplace(thunk, offset);
+    }
+
+    return offset;
 }
 
 // IFrameworkElement vtable offsets, past the 6 IInspectable methods.
@@ -5420,7 +5714,7 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
         return 0;
     }
 
-    g_hookCallCounter++;
+    HookCallCounterGuard hookCounterGuard;
 
     TaskbarWndProcPreProcess(hWnd, Msg, &wParam, &lParam);
 
@@ -5431,8 +5725,6 @@ LRESULT WINAPI TrayUI_WndProc_Hook(void* pThis,
         ret = TaskbarWndProcPostProcess(hWnd, Msg, wParam, lParam,
                                         /*secondaryTaskbar=*/false, ret);
     }
-
-    g_hookCallCounter--;
 
     return ret;
 }
@@ -5445,7 +5737,7 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
                                              UINT Msg,
                                              WPARAM wParam,
                                              LPARAM lParam) {
-    g_hookCallCounter++;
+    HookCallCounterGuard hookCounterGuard;
 
     TaskbarWndProcPreProcess(hWnd, Msg, &wParam, &lParam);
 
@@ -5456,8 +5748,6 @@ LRESULT WINAPI CSecondaryTray_v_WndProc_Hook(void* pThis,
         ret = TaskbarWndProcPostProcess(hWnd, Msg, wParam, lParam,
                                         /*secondaryTaskbar=*/true, ret);
     }
-
-    g_hookCallCounter--;
 
     return ret;
 }
@@ -6058,15 +6348,69 @@ FrameworkElement GetTaskbarFrameElement(void* taskbarController) {
     return taskbarFrameElement;
 }
 
-// Removes the items whose element was destroyed, and finds the item of the
-// given element.
+// O(1) lookup and tracking of XAML elements without scanning every weak_ref
+// on each update. Expired entries are pruned lazily or during iteration.
 template <typename T>
-auto FindTrackedElement(std::vector<T>& items, FrameworkElement element) {
-    std::erase_if(items, [](const T& item) { return !item.element.get(); });
-    return std::find_if(items.begin(), items.end(), [&element](const T& item) {
-        return item.element.get() == element;
-    });
-}
+class TrackedElementMap {
+   public:
+    T* Find(FrameworkElement const& element) {
+        if (!element) {
+            return nullptr;
+        }
+        auto it = m_items.find(winrt::get_abi(element));
+        if (it == m_items.end()) {
+            return nullptr;
+        }
+        if (it->second.element.get() != element) {
+            m_items.erase(it);
+            return nullptr;
+        }
+        return &it->second;
+    }
+
+    void Erase(FrameworkElement const& element) {
+        if (!element) {
+            return;
+        }
+        m_items.erase(winrt::get_abi(element));
+    }
+
+    T& InsertOrAssign(FrameworkElement const& element, T&& value) {
+        if (m_items.size() > 64) {
+            PruneExpired();
+        }
+        auto [it, inserted] =
+            m_items.insert_or_assign(winrt::get_abi(element), std::move(value));
+        return it->second;
+    }
+
+    template <typename Func>
+    void ForEachAlive(Func&& func) {
+        for (auto it = m_items.begin(); it != m_items.end();) {
+            if (auto element = it->second.element.get()) {
+                func(element, it->second);
+                ++it;
+            } else {
+                it = m_items.erase(it);
+            }
+        }
+    }
+
+    void Clear() { m_items.clear(); }
+
+   private:
+    void PruneExpired() {
+        for (auto it = m_items.begin(); it != m_items.end();) {
+            if (!it->second.element.get()) {
+                it = m_items.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    std::unordered_map<void*, T> m_items;
+};
 
 // Frames the custom width was applied to, with the width the taskbar gave them.
 struct NativeFrame {
@@ -6074,39 +6418,34 @@ struct NativeFrame {
     double width;
 };
 
-void TrackNativeFrameWidth(std::vector<NativeFrame>& frames,
+void TrackNativeFrameWidth(TrackedElementMap<NativeFrame>& frames,
                            FrameworkElement element,
                            double width) {
-    auto it = FindTrackedElement(frames, element);
-    if (it != frames.end()) {
-        it->width = width;
+    if (auto* existing = frames.Find(element)) {
+        existing->width = width;
     } else {
-        frames.push_back({
-            .element = winrt::make_weak(element),
-            .width = width,
-        });
+        frames.InsertOrAssign(element,
+                              NativeFrame{
+                                  .element = winrt::make_weak(element),
+                                  .width = width,
+                              });
     }
 }
 
-void UpdateNativeFrameWidths(const std::vector<NativeFrame>& frames) {
-    for (const auto& frame : frames) {
-        if (auto element = frame.element.get()) {
-            element.Width(g_unloading ? frame.width : g_settings.taskbarWidth);
-        }
-    }
+void UpdateNativeFrameWidths(TrackedElementMap<NativeFrame>& frames) {
+    frames.ForEachAlive([](FrameworkElement const& element,
+                           const NativeFrame& frame) {
+        element.Width(g_unloading ? frame.width : g_settings.taskbarWidth);
+    });
 }
 
-std::vector<NativeFrame> g_nativeTaskbarFrames;
+[[clang::no_destroy]] TrackedElementMap<NativeFrame> g_nativeTaskbarFrames;
 
 void ApplyNativeTaskbarFrameWidth(FrameworkElement taskbarFrameElement) {
     // A vertical frame is given a width, and a horizontal one a height.
     double width = taskbarFrameElement.Width();
     if (std::isnan(width) || !std::isnan(taskbarFrameElement.Height())) {
-        auto it =
-            FindTrackedElement(g_nativeTaskbarFrames, taskbarFrameElement);
-        if (it != g_nativeTaskbarFrames.end()) {
-            g_nativeTaskbarFrames.erase(it);
-        }
+        g_nativeTaskbarFrames.Erase(taskbarFrameElement);
         return;
     }
 
@@ -6178,7 +6517,8 @@ struct NativeTaskListButton {
     void* taskListButton;
 };
 
-std::vector<NativeTaskListButton> g_nativeTaskListButtons;
+[[clang::no_destroy]] TrackedElementMap<NativeTaskListButton>
+    g_nativeTaskListButtons;
 
 // The frame size the taskbar gives buttons, which is the same for all of them.
 // Buttons without a label have an icon panel of that width.
@@ -6196,12 +6536,12 @@ FrameworkElement GetTaskListButtonElement(void* taskListButton) {
 }
 
 void TrackNativeTaskListButton(void* taskListButton, FrameworkElement element) {
-    if (FindTrackedElement(g_nativeTaskListButtons, element) ==
-        g_nativeTaskListButtons.end()) {
-        g_nativeTaskListButtons.push_back({
-            .element = winrt::make_weak(element),
-            .taskListButton = taskListButton,
-        });
+    if (!g_nativeTaskListButtons.Find(element)) {
+        g_nativeTaskListButtons.InsertOrAssign(
+            element, NativeTaskListButton{
+                         .element = winrt::make_weak(element),
+                         .taskListButton = taskListButton,
+                     });
     }
 }
 
@@ -6223,8 +6563,7 @@ double GetNativeTaskListButtonFrameSize(void* taskListButton,
 // their visual states.
 void ApplyNativeTaskListButtonFrameSize(void* taskListButton,
                                         FrameworkElement element) {
-    if (FindTrackedElement(g_nativeTaskListButtons, element) !=
-        g_nativeTaskListButtons.end()) {
+    if (g_nativeTaskListButtons.Find(element)) {
         return;
     }
 
@@ -6259,8 +6598,7 @@ void ResizeNativeTaskListButtonIconPanels(
 
     EnumChildElements(repeater, [](FrameworkElement child) {
         if (winrt::get_class_name(child) != L"Taskbar.TaskListButton" ||
-            FindTrackedElement(g_nativeTaskListButtons, child) !=
-                g_nativeTaskListButtons.end()) {
+            g_nativeTaskListButtons.Find(child)) {
             return false;
         }
 
@@ -6302,19 +6640,16 @@ void UpdateNativeTaskListButtonFrameSizes() {
     double frameSize =
         g_unloading ? g_nativeTaskListButtonFrameSize : g_settings.taskbarWidth;
 
-    for (const auto& nativeTaskListButton : g_nativeTaskListButtons) {
-        auto element = nativeTaskListButton.element.get();
-        if (!element) {
-            continue;
-        }
+    g_nativeTaskListButtons.ForEachAlive(
+        [frameSize](FrameworkElement const& element,
+                    const NativeTaskListButton& nativeTaskListButton) {
+            UpdateNativeTaskListButtonLabelMaxWidth(element);
 
-        UpdateNativeTaskListButtonLabelMaxWidth(element);
-
-        if (!std::isnan(frameSize)) {
-            TaskListButton_TaskbarFrameSize_Original(
-                nativeTaskListButton.taskListButton, frameSize);
-        }
-    }
+            if (!std::isnan(frameSize)) {
+                TaskListButton_TaskbarFrameSize_Original(
+                    nativeTaskListButton.taskListButton, frameSize);
+            }
+        });
 }
 
 using TaskbarController_UpdateFrameHeight_t = void(WINAPI*)(void* pThis);
@@ -6416,7 +6751,7 @@ void WINAPI SystemTrayFrame_SetDouble_Height_Hook(void* pThis,
     SystemTrayFrame_SetDouble_Height_Original(pThis, method, value);
 }
 
-std::vector<NativeFrame> g_nativeSystemTrayFrames;
+[[clang::no_destroy]] TrackedElementMap<NativeFrame> g_nativeSystemTrayFrames;
 
 // The detailed layout gives the clock button and the button next to it fixed
 // heights. They're made minimum heights instead, so that the buttons fit their
@@ -6758,11 +7093,10 @@ void WINAPI SystemTrayFrame_SetDouble_Width_Hook(void* pThis,
 void UpdateNativeSystemTrayFrameWidths() {
     UpdateNativeFrameWidths(g_nativeSystemTrayFrames);
 
-    for (const auto& nativeFrame : g_nativeSystemTrayFrames) {
-        if (auto element = nativeFrame.element.get()) {
+    g_nativeSystemTrayFrames.ForEachAlive(
+        [](FrameworkElement const& element, const NativeFrame&) {
             UpdateNativeTrayButtonHeights(element);
-        }
-    }
+        });
 }
 
 
@@ -6902,12 +7236,8 @@ bool ApplyStyle(XamlRoot xamlRoot) {
         Media::VisualTreeHelper::GetParent(contentGrid).as<FrameworkElement>();
 
     double angle = g_unloading ? 0 : 90;
-    Media::RotateTransform transform;
-    transform.Angle(angle);
-    contentGrid.RenderTransform(transform);
-
-    float origin = g_unloading ? 0 : 0.5;
-    contentGrid.RenderTransformOrigin({origin, origin});
+    float origin = g_unloading ? 0 : 0.5f;
+    ApplyRotateTransform(contentGrid, angle, {origin, origin});
 
     // The taskbar host sets the frame width to the taskbar window width
     // whenever the window width changes, which might not be followed by
@@ -7007,92 +7337,14 @@ bool ApplyStyle(XamlRoot xamlRoot) {
     return true;
 }
 
-void RemoveExpiredQueuedApplyStyles() {
-    g_applyStyleQueued.erase(
-        std::remove_if(
-            g_applyStyleQueued.begin(), g_applyStyleQueued.end(),
-            [](const auto& xamlRootRef) { return !xamlRootRef.get(); }),
-        g_applyStyleQueued.end());
-}
-
-void RemoveQueuedApplyStyle(XamlRoot xamlRoot) {
-    g_applyStyleQueued.erase(
-        std::remove_if(g_applyStyleQueued.begin(), g_applyStyleQueued.end(),
-                       [&xamlRoot](const auto& queuedXamlRootRef) {
-                           auto queuedXamlRoot = queuedXamlRootRef.get();
-                           return !queuedXamlRoot || queuedXamlRoot == xamlRoot;
-                       }),
-        g_applyStyleQueued.end());
-}
-
-// Counts the live copies of a queued callback, so the count drops to zero once
-// the dispatcher has run or dropped it.
-struct QueuedApplyStyleGuard {
-    QueuedApplyStyleGuard() { g_queuedApplyStyleCount++; }
-    QueuedApplyStyleGuard(const QueuedApplyStyleGuard&) {
-        g_queuedApplyStyleCount++;
-    }
-    ~QueuedApplyStyleGuard() { g_queuedApplyStyleCount--; }
-};
-
 // Applies the style asynchronously, outside the measure pass that triggered it.
 // Mutating layout properties from within MeasureOverride can cause an
 // AG_E_LAYOUT_CYCLE fail-fast on some Taskbar.View.dll builds. At most one
 // apply is queued per XamlRoot (taskbar) at a time, otherwise every measure
 // pass of the taskbar and system tray frames would queue a redundant one.
-void QueueApplyStyle(FrameworkElement element) {
-    auto xamlRoot = element.XamlRoot();
-    if (!xamlRoot) {
-        return;
-    }
-
-    RemoveExpiredQueuedApplyStyles();
-
-    if (std::find_if(g_applyStyleQueued.begin(), g_applyStyleQueued.end(),
-                     [&xamlRoot](const auto& queuedXamlRootRef) {
-                         auto queuedXamlRoot = queuedXamlRootRef.get();
-                         return queuedXamlRoot && queuedXamlRoot == xamlRoot;
-                     }) != g_applyStyleQueued.end()) {
-        return;
-    }
-
-    auto xamlRootWeak = winrt::make_weak(xamlRoot);
-    g_applyStyleQueued.push_back(xamlRootWeak);
-
-    try {
-        auto asyncOperation = element.Dispatcher().TryRunAsync(
-            winrt::Windows::UI::Core::CoreDispatcherPriority::Normal,
-            [xamlRootWeak, guard = QueuedApplyStyleGuard{}]() {
-                auto xamlRoot = xamlRootWeak.get();
-                if (!xamlRoot) {
-                    RemoveExpiredQueuedApplyStyles();
-                    return;
-                }
-
-                RemoveQueuedApplyStyle(xamlRoot);
-
-                try {
-                    ApplyStyleIfNeeded(xamlRoot);
-                } catch (...) {
-                    HRESULT hr = winrt::to_hresult();
-                    Wh_Log(L"Error %08X", hr);
-                }
-            });
-
-        if (asyncOperation.Status() ==
-                winrt::Windows::Foundation::AsyncStatus::Completed &&
-            !asyncOperation.GetResults()) {
-            if (auto queuedXamlRoot = xamlRootWeak.get()) {
-                RemoveQueuedApplyStyle(queuedXamlRoot);
-            } else {
-                RemoveExpiredQueuedApplyStyles();
-            }
-        }
-    } catch (...) {
-        RemoveQueuedApplyStyle(xamlRoot);
-        HRESULT hr = winrt::to_hresult();
-        Wh_Log(L"Error %08X", hr);
-    }
+void QueueApplyStyle(FrameworkElement const& element) {
+    QueueTaskbarUpdate(element, /*applyStyle=*/true,
+                       /*applyAppearance=*/false);
 }
 
 using AugmentedEntryPointButton_UpdateButtonPadding_t =
@@ -7148,15 +7400,11 @@ void ApplyAugmentedEntryPointButtonStyle(void* pThis) {
         bool widePanel = panelGrid.Width() > panelGrid.Height();
         if (!widePanel) {
             double angle = g_unloading ? 0 : -90;
+            float origin = g_unloading ? 0 : 0.5f;
 
             Wh_Log(L"Setting angle=%f for child", angle);
 
-            Media::RotateTransform transform;
-            transform.Angle(angle);
-            child.RenderTransform(transform);
-
-            float origin = g_unloading ? 0 : 0.5;
-            child.RenderTransformOrigin({origin, origin});
+            ApplyRotateTransform(child, angle, {origin, origin});
 
             return false;
         }
@@ -7180,15 +7428,11 @@ void ApplyAugmentedEntryPointButtonStyle(void* pThis) {
             (badgeSmall =
                  FindChildByName(badgeSmall, L"BadgeAnchorSmallTicker"))) {
             double angle = g_unloading ? 0 : -90;
+            float origin = g_unloading ? 0 : 0.5f;
 
             Wh_Log(L"Setting angle=%f for small badge", angle);
 
-            Media::RotateTransform transform;
-            transform.Angle(angle);
-            badgeSmall.RenderTransform(transform);
-
-            float origin = g_unloading ? 0 : 0.5;
-            badgeSmall.RenderTransformOrigin({origin, origin});
+            ApplyRotateTransform(badgeSmall, angle, {origin, origin});
         }
 
         FrameworkElement badgeLarge = tickerGrid;
@@ -7198,15 +7442,11 @@ void ApplyAugmentedEntryPointButtonStyle(void* pThis) {
             (badgeLarge =
                  FindChildByName(badgeLarge, L"BadgeAnchorLargeTicker"))) {
             double angle = g_unloading ? 0 : -90;
+            float origin = g_unloading ? 0 : 0.5f;
 
             Wh_Log(L"Setting angle=%f for small badge", angle);
 
-            Media::RotateTransform transform;
-            transform.Angle(angle);
-            badgeLarge.RenderTransform(transform);
-
-            float origin = g_unloading ? 0 : 0.5;
-            badgeLarge.RenderTransformOrigin({origin, origin});
+            ApplyRotateTransform(badgeLarge, angle, {origin, origin});
         }
 
         return false;
@@ -7249,12 +7489,8 @@ void ApplyNotifyIconViewStyle(FrameworkElement notifyIconViewElement) {
         (child =
              FindChildByClassName(child, L"Windows.UI.Xaml.Controls.Image"))) {
         double angle = g_unloading ? 0 : -90;
-        Media::RotateTransform transform;
-        transform.Angle(angle);
-        child.RenderTransform(transform);
-
-        float origin = g_unloading ? 0 : 0.5;
-        child.RenderTransformOrigin({origin, origin});
+        float origin = g_unloading ? 0 : 0.5f;
+        ApplyRotateTransform(child, angle, {origin, origin});
     }
 }
 
@@ -7267,12 +7503,8 @@ enum class SystemTrayIconType {
 void ApplySystemTrayIconContentStyle(FrameworkElement iconContent,
                                      SystemTrayIconType iconType) {
     double angle = g_unloading ? 0 : -90;
-    Media::RotateTransform transform;
-    transform.Angle(angle);
-    iconContent.RenderTransform(transform);
-
-    float origin = g_unloading ? 0 : 0.5;
-    iconContent.RenderTransformOrigin({origin, origin});
+    float origin = g_unloading ? 0 : 0.5f;
+    ApplyRotateTransform(iconContent, angle, {origin, origin});
 
     int clockContainerHeight = g_settings.clockContainerHeight;
     if (clockContainerHeight <= 0) {
@@ -7394,13 +7626,6 @@ void ApplySystemTrayIconContentStyle(FrameworkElement iconContent,
             iconContentGrid.HorizontalAlignment(HorizontalAlignment::Center);
         }
 
-        if (g_unloading) {
-            iconContentGrid.as<DependencyObject>().ClearValue(
-                FrameworkElement::HorizontalAlignmentProperty());
-        } else {
-            iconContentGrid.HorizontalAlignment(HorizontalAlignment::Center);
-        }
-
         Thickness margin = batteryTextBlock.Margin();
         margin.Left = g_unloading ? 3 : 0;
         batteryTextBlock.Margin(margin);
@@ -7481,12 +7706,8 @@ void ApplySystemTrayChevronIconViewStyle(
         !g_unloading && g_settings.taskbarLocation == TaskbarLocation::right;
 
     double angle = shouldRotate ? 180 : 0;
-    Media::RotateTransform transform;
-    transform.Angle(angle);
-    baseTextBlock.RenderTransform(transform);
-
-    float origin = shouldRotate ? 0.5 : 0;
-    baseTextBlock.RenderTransformOrigin({origin, origin});
+    float origin = shouldRotate ? 0.5f : 0.0f;
+    ApplyRotateTransform(baseTextBlock, angle, {origin, origin});
 }
 
 using IconView_IconView_t = void*(WINAPI*)(PVOID pThis);
@@ -7791,23 +8012,13 @@ void UpdateTaskListButton(FrameworkElement taskListButtonElement) {
         winrt::Windows::Foundation::Numerics::float3::zero());
 
     double angle = g_unloading ? 0 : -90;
-    Media::RotateTransform transform;
-    transform.Angle(angle);
-    iconElement.RenderTransform(transform);
-
-    float origin = g_unloading ? 0 : 0.5;
-    iconElement.RenderTransformOrigin({origin, origin});
+    float origin = g_unloading ? 0 : 0.5f;
+    ApplyRotateTransform(iconElement, angle, {origin, origin});
 
     auto labelControlElement =
         FindChildByName(iconPanelElement, L"LabelControl");
     if (labelControlElement) {
-        double angle = g_unloading ? 0 : -90;
-        Media::RotateTransform transform;
-        transform.Angle(angle);
-        labelControlElement.RenderTransform(transform);
-
-        float origin = g_unloading ? 0 : 0.5;
-        labelControlElement.RenderTransformOrigin({origin, origin});
+        ApplyRotateTransform(labelControlElement, angle, {origin, origin});
 
         Controls::Grid::SetColumn(labelControlElement, g_unloading ? 1 : 0);
 
@@ -7856,8 +8067,19 @@ void UpdateTaskListButton(FrameworkElement taskListButtonElement) {
             // moved to the top-right corner of the icon, which is the top-left
             // corner before the taskbar rotation. Until the badge is laid out,
             // it's only rotated.
-            Media::CompositeTransform transform;
-            if (!g_unloading) {
+            auto transform =
+                badgeElement.RenderTransform()
+                    .try_as<Media::CompositeTransform>();
+            if (!transform) {
+                transform = Media::CompositeTransform();
+                badgeElement.RenderTransform(transform);
+            }
+
+            if (g_unloading) {
+                transform.Rotation(0);
+                transform.TranslateX(0);
+                transform.TranslateY(0);
+            } else {
                 transform.Rotation(-90);
 
                 double badgeWidth = badgeElement.ActualWidth();
@@ -7869,13 +8091,17 @@ void UpdateTaskListButton(FrameworkElement taskListButtonElement) {
                                          (badgeOffset.x + badgeWidth / 2));
                     transform.TranslateY(iconOffset.y -
                                          (badgeOffset.y + badgeHeight / 2));
+                } else {
+                    transform.TranslateX(0);
+                    transform.TranslateY(0);
                 }
             }
 
-            badgeElement.RenderTransform(transform);
-
-            float origin = g_unloading ? 0 : 0.5;
-            badgeElement.RenderTransformOrigin({origin, origin});
+            float badgeOrigin = g_unloading ? 0 : 0.5f;
+            if (badgeElement.RenderTransformOrigin() !=
+                winrt::Windows::Foundation::Point{badgeOrigin, badgeOrigin}) {
+                badgeElement.RenderTransformOrigin({badgeOrigin, badgeOrigin});
+            }
 
             badgeElement.Margin(margin);
         }
@@ -7884,13 +8110,7 @@ void UpdateTaskListButton(FrameworkElement taskListButtonElement) {
     // Fix rotation for number overlays (from the Taskbar Numberer mod).
     if (auto numberOverlay =
             FindChildByName(iconPanelElement, L"WindhawkNumberOverlay")) {
-        double angle = g_unloading ? 0 : -90;
-        Media::RotateTransform transform;
-        transform.Angle(angle);
-        numberOverlay.RenderTransform(transform);
-
-        float origin = g_unloading ? 0 : 0.5;
-        numberOverlay.RenderTransformOrigin({origin, origin});
+        ApplyRotateTransform(numberOverlay, angle, {origin, origin});
     }
 
     bool indicatorsOnTop = false;
@@ -7936,8 +8156,6 @@ void UpdateTaskListButton(FrameworkElement taskListButtonElement) {
 using TaskListButton_UpdateVisualStates_t = void(WINAPI*)(void* pThis);
 TaskListButton_UpdateVisualStates_t TaskListButton_UpdateVisualStates_Original;
 void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
-    Wh_Log(L">");
-
     if (g_hasNativeVerticalTaskbar) {
         FrameworkElement element = nullptr;
         if (!g_unloading) {
@@ -8023,7 +8241,8 @@ struct NativeTaskbarBackground {
     int location;
 };
 
-std::vector<NativeTaskbarBackground> g_nativeTaskbarBackgrounds;
+[[clang::no_destroy]] TrackedElementMap<NativeTaskbarBackground>
+    g_nativeTaskbarBackgrounds;
 
 [[clang::no_destroy]] std::optional<
     std::list<FrameworkElementLoadedEventRevoker>>
@@ -8049,18 +8268,19 @@ int GetNativeTaskbarBackgroundLocation(FrameworkElement element, int location) {
     return TaskbarLocationToEdge(GetTaskbarLocationSecondary());
 }
 
-void UpdateNativeTaskbarBackground(const NativeTaskbarBackground& background) {
-    if (auto element = background.element.get()) {
-        TaskbarBackground_Location_Original(
-            background.taskbarBackground,
-            GetNativeTaskbarBackgroundLocation(element, background.location));
-    }
+void UpdateNativeTaskbarBackground(FrameworkElement const& element,
+                                   const NativeTaskbarBackground& background) {
+    TaskbarBackground_Location_Original(
+        background.taskbarBackground,
+        GetNativeTaskbarBackgroundLocation(element, background.location));
 }
 
 void UpdateNativeTaskbarBackgrounds() {
-    for (const auto& background : g_nativeTaskbarBackgrounds) {
-        UpdateNativeTaskbarBackground(background);
-    }
+    g_nativeTaskbarBackgrounds.ForEachAlive(
+        [](FrameworkElement const& element,
+           const NativeTaskbarBackground& background) {
+            UpdateNativeTaskbarBackground(element, background);
+        });
 }
 
 void UpdateNativeTaskbarBackgroundWhenLoaded(FrameworkElement element);
@@ -8107,10 +8327,9 @@ void UpdateNativeTaskbarBackgroundWhenTrayAdded(FrameworkElement element) {
             }
 
             try {
-                auto it =
-                    FindTrackedElement(g_nativeTaskbarBackgrounds, element);
-                if (it != g_nativeTaskbarBackgrounds.end()) {
-                    UpdateNativeTaskbarBackground(*it);
+                if (auto* background =
+                        g_nativeTaskbarBackgrounds.Find(element)) {
+                    UpdateNativeTaskbarBackground(element, *background);
                 }
 
                 UpdateNativeTaskbarBackgroundWhenLoaded(element);
@@ -8165,10 +8384,9 @@ void UpdateNativeTaskbarBackgroundWhenLoaded(FrameworkElement element) {
             }
 
             try {
-                auto it =
-                    FindTrackedElement(g_nativeTaskbarBackgrounds, element);
-                if (it != g_nativeTaskbarBackgrounds.end()) {
-                    UpdateNativeTaskbarBackground(*it);
+                if (auto* background =
+                        g_nativeTaskbarBackgrounds.Find(element)) {
+                    UpdateNativeTaskbarBackground(element, *background);
                 }
 
                 UpdateNativeTaskbarBackgroundWhenLoaded(element);
@@ -8190,17 +8408,17 @@ int TrackNativeTaskbarBackground(void* taskbarBackground, int location) {
         return location;
     }
 
-    auto it = FindTrackedElement(g_nativeTaskbarBackgrounds, element);
-    if (it != g_nativeTaskbarBackgrounds.end()) {
-        it->location = location;
+    if (auto* existing = g_nativeTaskbarBackgrounds.Find(element)) {
+        existing->location = location;
         return GetNativeTaskbarBackgroundLocation(element, location);
     }
 
-    g_nativeTaskbarBackgrounds.push_back({
-        .element = winrt::make_weak(element),
-        .taskbarBackground = taskbarBackground,
-        .location = location,
-    });
+    g_nativeTaskbarBackgrounds.InsertOrAssign(
+        element, NativeTaskbarBackground{
+                     .element = winrt::make_weak(element),
+                     .taskbarBackground = taskbarBackground,
+                     .location = location,
+                 });
 
     UpdateNativeTaskbarBackgroundWhenLoaded(element);
 
@@ -8254,12 +8472,8 @@ void ApplyExperienceButtonStyle(FrameworkElement toggleButtonElement) {
     }
 
     double angle = g_unloading ? 0 : -90;
-    Media::RotateTransform transform;
-    transform.Angle(angle);
-    iconElement.RenderTransform(transform);
-
-    float origin = g_unloading ? 0 : 0.5;
-    iconElement.RenderTransformOrigin({origin, origin});
+    float origin = g_unloading ? 0 : 0.5f;
+    ApplyRotateTransform(iconElement, angle, {origin, origin});
 
     auto xamlRoot = toggleButtonElement.XamlRoot();
     if (xamlRoot) {
@@ -8341,12 +8555,7 @@ void WINAPI OverflowFlyoutList_OnApplyTemplate_Hook(LPVOID pThis) {
         return;
     }
 
-    Media::RotateTransform transform;
-    transform.Angle(90);
-    element.RenderTransform(transform);
-
-    float origin = 0.5;
-    element.RenderTransformOrigin({origin, origin});
+    ApplyRotateTransform(element, 90, {0.5f, 0.5f});
 
     double desiredSize = 300;
 
@@ -8397,12 +8606,8 @@ void WINAPI CopilotIcon_UpdateVisualStates_Hook(void* pThis) {
         (child = FindChildByName(child, L"ContentGrid")) &&
         (child = FindChildByName(child, L"LottieIcon"))) {
         double angle = g_unloading ? 0 : -90;
-        Media::RotateTransform transform;
-        transform.Angle(angle);
-        child.RenderTransform(transform);
-
-        float origin = g_unloading ? 0 : 0.5;
-        child.RenderTransformOrigin({origin, origin});
+        float origin = g_unloading ? 0 : 0.5f;
+        ApplyRotateTransform(child, angle, {origin, origin});
     }
 }
 
@@ -8808,6 +9013,12 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
                                      uFlags);
     };
 
+    if (g_hasNativeVerticalTaskbar &&
+        (g_settings.jumpListAlignment == JumpListAlignment::top ||
+         (uFlags & SWP_NOMOVE))) {
+        return original();
+    }
+
     WCHAR szClassName[64];
     if (GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) == 0) {
         return original();
@@ -8817,9 +9028,7 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
         // The native vertical taskbar places its windows next to it, and only
         // the vertical alignment of jump lists is customized. It aligns jump
         // lists to the top of their button.
-        if (g_settings.jumpListAlignment == JumpListAlignment::top ||
-            (uFlags & SWP_NOMOVE) ||
-            _wcsicmp(szClassName, L"Windows.UI.Core.CoreWindow") != 0 ||
+        if (_wcsicmp(szClassName, L"Windows.UI.Core.CoreWindow") != 0 ||
             !IsJumpViewWindow(hWnd)) {
             return original();
         }
@@ -9475,11 +9684,15 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         return original();
     }
 
-    Wh_Log(L"> %08X", (DWORD)(DWORD_PTR)hwnd);
+    if (g_hasNativeVerticalTaskbar &&
+        g_settings.startMenuAlignment == StartMenuAlignment::windowsDefault &&
+        g_settings.taskbarLocation == GetTaskbarLocationSecondary()) {
+        return original();
+    }
 
     DWORD processId = 0;
     DWORD threadId = GetWindowThreadProcessId(hwnd, &processId);
-    if (!processId || !threadId) {
+    if (!processId || !threadId || processId == GetCurrentProcessId()) {
         return original();
     }
 
@@ -9649,25 +9862,25 @@ int WINAPI TaskbarFrame_MeasureOverride_Hook(
     void* pThis,
     winrt::Windows::Foundation::Size size,
     winrt::Windows::Foundation::Size* resultSize) {
-    g_hookCallCounter++;
+    HookCallCounterGuard hookCounterGuard;
 
-    FrameworkElement taskbarFrame = nullptr;
-    ((IUnknown*)pThis)
-        ->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                         winrt::put_abi(taskbarFrame));
-    if (taskbarFrame) {
-        if (!g_hasNativeVerticalTaskbar) {
-            QueueApplyStyle(taskbarFrame);
-        }
-        if (!g_unloading) {
-            QueueApplyAppearance(taskbarFrame);
+    bool needStyle = !g_hasNativeVerticalTaskbar;
+    bool needAppearance = !g_unloading && HasAppearanceOverrides();
+    if (needStyle || needAppearance) {
+        FrameworkElement taskbarFrame = nullptr;
+        ((IUnknown*)pThis)
+            ->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                             winrt::put_abi(taskbarFrame));
+        if (taskbarFrame) {
+            QueueTaskbarUpdate(taskbarFrame, needStyle, needAppearance);
         }
     }
 
     int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
 
-    g_pendingMeasureOverride = false;
-    g_hookCallCounter--;
+    if (g_pendingMeasureOverride.exchange(false) && g_measureOverrideEvent) {
+        SetEvent(g_measureOverrideEvent);
+    }
 
     return ret;
 }
@@ -9681,35 +9894,28 @@ int WINAPI SystemTrayFrame_MeasureOverride_Hook(
     void* pThis,
     winrt::Windows::Foundation::Size size,
     winrt::Windows::Foundation::Size* resultSize) {
-    g_hookCallCounter++;
+    HookCallCounterGuard hookCounterGuard;
 
-    FrameworkElement systemTrayFrame = nullptr;
-    ((IUnknown*)pThis)
-        ->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                         winrt::put_abi(systemTrayFrame));
-    if (systemTrayFrame) {
-        if (!g_hasNativeVerticalTaskbar) {
-            QueueApplyStyle(systemTrayFrame);
-        }
-        if (!g_unloading && g_settings.hideSystemTray) {
-            QueueApplyAppearance(systemTrayFrame);
+    bool needStyle = !g_hasNativeVerticalTaskbar;
+    bool needAppearance = !g_unloading && g_settings.hideSystemTray;
+    if (needStyle || needAppearance) {
+        FrameworkElement systemTrayFrame = nullptr;
+        ((IUnknown*)pThis)
+            ->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                             winrt::put_abi(systemTrayFrame));
+        if (systemTrayFrame) {
+            QueueTaskbarUpdate(systemTrayFrame, needStyle, needAppearance);
         }
     }
 
-    int ret = SystemTrayFrame_MeasureOverride_Original(pThis, size, resultSize);
-
-    g_hookCallCounter--;
-
-    return ret;
+    return SystemTrayFrame_MeasureOverride_Original(pThis, size, resultSize);
 }
 
 using ExperienceToggleButton_UpdateVisualStates_t = void(WINAPI*)(void* pThis);
 ExperienceToggleButton_UpdateVisualStates_t
     ExperienceToggleButton_UpdateVisualStates_Original;
 void WINAPI ExperienceToggleButton_UpdateVisualStates_Hook(void* pThis) {
-    g_hookCallCounter++;
-
-    Wh_Log(L">");
+    HookCallCounterGuard hookCounterGuard;
 
     ExperienceToggleButton_UpdateVisualStates_Original(pThis);
 
@@ -9736,8 +9942,6 @@ void WINAPI ExperienceToggleButton_UpdateVisualStates_Hook(void* pThis) {
         HRESULT hr = winrt::to_hresult();
         Wh_Log(L"ExperienceToggleButton error %08X", hr);
     }
-
-    g_hookCallCounter--;
 }
 
 namespace StartMenuUI {
@@ -9942,25 +10146,13 @@ void ApplyStyleClassicStartMenu(FrameworkElement content,
                     }
                 }
 
-                Media::RotateTransform transform;
-                transform.Angle(angle);
-                startSizingFrame.RenderTransform(transform);
-                Media::RotateTransform transform2;
-                transform2.Angle(-angle);
-                rootGridContent.RenderTransform(transform2);
-                if (rootGridShadow) {
-                    Media::RotateTransform transform3;
-                    transform3.Angle(-angle);
-                    rootGridShadow.RenderTransform(transform3);
-                }
-
                 auto origin = adjustAnimation
-                                  ? winrt::Windows::Foundation::Point{0.5, 0.5}
+                                  ? winrt::Windows::Foundation::Point{0.5f, 0.5f}
                                   : winrt::Windows::Foundation::Point{};
-                startSizingFrame.RenderTransformOrigin(origin);
-                rootGridContent.RenderTransformOrigin(origin);
+                ApplyRotateTransform(startSizingFrame, angle, origin);
+                ApplyRotateTransform(rootGridContent, -angle, origin);
                 if (rootGridShadow) {
-                    rootGridShadow.RenderTransformOrigin(origin);
+                    ApplyRotateTransform(rootGridShadow, -angle, origin);
                 }
             }
         }
@@ -10800,6 +10992,9 @@ void ApplyVerticalSettings(bool settingsChanged = false) {
     g_applyingSettings = true;
 
     if (!settingsChanged) {
+        if (g_measureOverrideEvent) {
+            ResetEvent(g_measureOverrideEvent);
+        }
         g_pendingMeasureOverride = true;
     }
 
@@ -10808,12 +11003,14 @@ void ApplyVerticalSettings(bool settingsChanged = false) {
 
     if (!settingsChanged) {
         // Wait for the change to apply.
-        for (int i = 0; i < 100; i++) {
-            if (!g_pendingMeasureOverride) {
-                break;
+        if (g_measureOverrideEvent) {
+            if (g_pendingMeasureOverride) {
+                WaitForSingleObject(g_measureOverrideEvent, 10000);
             }
-
-            Sleep(100);
+        } else {
+            for (int i = 0; i < 100 && g_pendingMeasureOverride; i++) {
+                Sleep(100);
+            }
         }
     }
 
@@ -11854,9 +12051,11 @@ void LoadSettings() {
     g_settings.ctrlClickToMute = Wh_GetIntSetting(L"ctrlClickToMute");
     g_settings.ctrlMiddleClickToMute =
         Wh_GetIntSetting(L"ctrlMiddleClickToMute");
-    g_settings.ctrlScrollVolumeChange =
-        Wh_GetIntSetting(L"ctrlScrollVolumeChange");
-    g_settings.touchpadScroll = Wh_GetIntSetting(L"touchpadScroll");
+    g_settings.ctrlScrollVolumeChange.store(
+        Wh_GetIntSetting(L"ctrlScrollVolumeChange") != 0,
+        std::memory_order_relaxed);
+    g_settings.touchpadScroll.store(Wh_GetIntSetting(L"touchpadScroll") != 0,
+                                    std::memory_order_relaxed);
     g_settings.terseFormat = Wh_GetIntSetting(L"terseFormat");
 
     g_settings.tooltipColor.reset();
@@ -11905,11 +12104,11 @@ void LoadSettings() {
         Wh_GetIntSetting(L"dockAnimationEnabled");
 
     PCWSTR dockAnimType = Wh_GetStringSetting(L"dockAnimationType");
-    g_settings.dockAnimationType = 0;  // cosine
+    g_settings.dockAnimationType = DockAnimationType::cosine;
     if (wcscmp(dockAnimType, L"linear") == 0) {
-        g_settings.dockAnimationType = 1;
+        g_settings.dockAnimationType = DockAnimationType::linear;
     } else if (wcscmp(dockAnimType, L"exponential") == 0) {
-        g_settings.dockAnimationType = 2;
+        g_settings.dockAnimationType = DockAnimationType::exponential;
     }
     Wh_FreeStringSetting(dockAnimType);
 
@@ -11952,11 +12151,14 @@ void LoadSettings() {
         Wh_GetIntSetting(L"dockTaskbarLabelsMode");
 
     PCWSTR excludeMode = Wh_GetStringSetting(L"dockExcludeSystemButtonsMode");
-    g_settings.dockExcludeSystemButtonsMode = 2;  // appsOnly
+    g_settings.dockExcludeSystemButtonsMode =
+        DockExcludeSystemButtonsMode::appsOnly;
     if (wcscmp(excludeMode, L"excludeStart") == 0) {
-        g_settings.dockExcludeSystemButtonsMode = 1;
+        g_settings.dockExcludeSystemButtonsMode =
+            DockExcludeSystemButtonsMode::excludeStart;
     } else if (wcscmp(excludeMode, L"all") == 0) {
-        g_settings.dockExcludeSystemButtonsMode = 0;
+        g_settings.dockExcludeSystemButtonsMode =
+            DockExcludeSystemButtonsMode::all;
     }
     Wh_FreeStringSetting(excludeMode);
 }
@@ -12028,6 +12230,8 @@ BOOL Wh_ModInit() {
     }
 
     // ===== Explorer =====
+    g_measureOverrideEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+
     if (!HookTaskbarDllSymbols()) {
         return FALSE;
     }
@@ -12100,7 +12304,7 @@ BOOL Wh_ModInit() {
     WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook,
                                    &CreateWindowExW_Original);
 
-    if (g_settings.touchpadScroll) {
+    if (g_settings.touchpadScroll.load(std::memory_order_relaxed)) {
         TouchpadThreadInit();
     }
 
@@ -12243,8 +12447,13 @@ void Wh_ModUninit() {
         Sleep(100);
     }
 
-    while (g_queuedApplyStyleCount > 0 || g_queuedApplyCount > 0) {
+    while (g_queuedTaskbarUpdateCount > 0) {
         Sleep(100);
+    }
+
+    if (g_measureOverrideEvent) {
+        CloseHandle(g_measureOverrideEvent);
+        g_measureOverrideEvent = nullptr;
     }
 
     if (g_target == Target::Explorer) {
@@ -12263,8 +12472,14 @@ void Wh_ModUninit() {
                 hTaskbarWnd,
                 [](void*) {
                     g_knownTaskbarXamlRoots.clear();
-                    g_applyAppearanceQueued.clear();
-                    HideVolumeTooltip();
+                    g_pendingTaskbarUpdates.clear();
+                    g_nativeTaskbarFrames.Clear();
+                    g_nativeSystemTrayFrames.Clear();
+                    g_nativeTaskListButtons.Clear();
+                    g_nativeTaskbarBackgrounds.Clear();
+                    g_chromiumAudioSubprocessCache.clear();
+                    g_lastTaskListActiveItem.clear();
+                    UninitVolumeTooltip();
                     SndVolUninit();
                     g_touchpadHover.element = nullptr;
                 },
@@ -12288,21 +12503,34 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
 
         ApplyVerticalSettings(/*settingsChanged=*/true);
 
-        if (g_settings.touchpadScroll) {
+        if (g_settings.touchpadScroll.load(std::memory_order_relaxed)) {
             TouchpadThreadInit();
         } else {
             TouchpadThreadUninit();
         }
 
         if (HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd()) {
+            struct SettingsChangedUiParam {
+                HWND hTaskbarWnd;
+                bool triggerAppearanceDiscovery;
+            } param{
+                hTaskbarWnd,
+                g_appearanceSymbolsOk && HasAppearanceOverrides(),
+            };
             RunFromWindowThread(
                 hTaskbarWnd,
-                [](void*) {
+                [](void* p) {
+                    const auto* param =
+                        static_cast<const SettingsChangedUiParam*>(p);
                     HideVolumeTooltip();
                     ApplyAppearanceAll();
                     DockAnimation::OnSettingsChangedUI();
+                    if (param->triggerAppearanceDiscovery &&
+                        g_knownTaskbarXamlRoots.empty()) {
+                        TriggerTaskbarRelayout(param->hTaskbarWnd);
+                    }
                 },
-                nullptr);
+                &param);
         }
     } else if (g_target == Target::StartMenuExperienceHost) {
         HWND hCoreWnd = StartMenuUI::GetCoreWnd();
